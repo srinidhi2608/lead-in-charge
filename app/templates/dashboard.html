@@ -4,66 +4,201 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Delivery Governance · {{ cfg.ado.project }}</title>
+  <script>document.documentElement.classList.add("js");</script>
   <style>
+    /* Palette roles (light, then dark). Ordinal blue ramp for workflow categories, validated with
+       validate_palette.js --ordinal in both modes. Status colours always ship with an icon + label. */
     :root {
-      --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6676; --border: #dfe3ea;
-      --accent: #2f5bd3; --ok: #1f7a4d; --ok-bg: #e5f4ec; --warn: #9a5b00; --warn-bg: #fff3dc;
-      --bad: #b3261e; --bad-bg: #fde8e6; --chip: #eef1f6;
+      color-scheme: light;
+      --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --grid: #e7e7e7;
+      --baseline: #c2c2c2; --border: rgba(11, 11, 11, .10); --hover: rgba(11, 11, 11, .035); --chip: #f1f1f1;
+      --link: #1b64be; --btn: #1b64be; --btn-ink: #ffffff; --focus: #1b64be;
+      --series-1: #257de0;
+      --cat-not_started: #84b9f3; --cat-in_progress: #257de0; --cat-closing: #0f4a96;
+      --status-good: #0aac23; --status-warning: #fbb315; --status-serious: #f18a59; --status-critical: #dc3c3d;
+      --tint-critical: rgba(220, 60, 61, .09); --tint-warning: rgba(251, 179, 21, .15);
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #12151b; --panel: #1a1e26; --text: #e5e8ee; --muted: #9aa3b2; --border: #2c323d;
-        --accent: #7c9cff; --ok: #6fd3a0; --ok-bg: #173327; --warn: #f2bf62; --warn-bg: #3a2c12;
-        --bad: #ff8a80; --bad-bg: #3d1c1a; --chip: #252a34;
+        color-scheme: dark;
+        --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030;
+        --baseline: #474747; --border: rgba(255, 255, 255, .10); --hover: rgba(255, 255, 255, .045); --chip: #242424;
+        --link: #6aabf1; --btn: #338ced; --btn-ink: #0b0b0b; --focus: #6aabf1;
+        --series-1: #338ced;
+        --cat-not_started: #1757ac; --cat-in_progress: #338ced; --cat-closing: #9dc8f7;
+        --tint-critical: rgba(220, 60, 61, .16); --tint-warning: rgba(251, 179, 21, .12);
       }
     }
     * { box-sizing: border-box; }
     body { margin: 0; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-           background: var(--bg); color: var(--text); }
-    header { padding: 20px 28px 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
-    header h1 { margin: 0; font-size: 20px; font-weight: 650; }
-    header .scope { color: var(--muted); margin-top: 2px; }
-    main { padding: 20px 28px 40px; max-width: 1400px; }
-    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-    .chip { background: var(--chip); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px;
-            font-size: 12.5px; }
-    .chip b { font-weight: 600; }
-    .chip.local { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
-    .chip.external { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
-    .chip.send { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
-    .toolbar { display: flex; align-items: center; gap: 12px; margin: 4px 0 18px; flex-wrap: wrap; }
-    button { font: inherit; font-weight: 600; padding: 7px 14px; border-radius: 6px; cursor: pointer;
-             border: 1px solid var(--accent); background: var(--accent); color: #fff; }
-    button:disabled { opacity: .55; cursor: progress; }
-    .status { color: var(--muted); }
-    .status.err { color: var(--bad); }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
-    .card .label { color: var(--muted); font-size: 12.5px; }
-    .card .value { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
-    .card.alert .value { color: var(--bad); }
-    section { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 18px; }
-    section h2 { font-size: 15px; margin: 0; padding: 12px 14px; border-bottom: 1px solid var(--border); }
-    section h2 .count { color: var(--muted); font-weight: 400; }
-    .table-wrap { overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%; }
-    th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
-    tr:last-child td { border-bottom: none; }
-    td.num { text-align: right; font-variant-numeric: tabular-nums; }
-    tr.missing { background: var(--bad-bg); }
-    .missing-tag { color: var(--bad); font-weight: 700; }
-    .muted { color: var(--muted); }
-    .empty { padding: 16px 14px; color: var(--muted); }
-    .warn-box { background: var(--warn-bg); color: var(--warn); border-radius: 6px; padding: 8px 12px; margin-bottom: 14px; }
-    .err-box { background: var(--bad-bg); color: var(--bad); border-radius: 6px; padding: 8px 12px; margin-bottom: 14px; }
-    a { color: var(--accent); text-decoration: none; }
+           background: var(--page); color: var(--ink); }
+    a { color: var(--link); text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .role { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 4px; background: var(--chip); }
-    footer { color: var(--muted); font-size: 12px; padding: 0 28px 24px; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    code { font-size: 12.5px; }
+    .muted { color: var(--ink-2); }
+    .ic { width: 14px; height: 14px; flex: none; }
+    .st-critical .ic, .ic.st-critical { color: var(--status-critical); }
+    .st-warning .ic, .ic.st-warning { color: var(--status-warning); }
+    .st-serious .ic, .ic.st-serious { color: var(--status-serious); }
+    .st-good .ic, .ic.st-good { color: var(--status-good); }
+
+    header { padding: 18px 28px 14px; border-bottom: 1px solid var(--border); background: var(--surface); }
+    header h1 { margin: 0; font-size: 20px; font-weight: 650; }
+    header .scope { color: var(--ink-2); margin-top: 2px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .chip { background: var(--chip); border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px;
+            font-size: 12.5px; display: inline-flex; align-items: center; gap: 6px; }
+    .chip b { font-weight: 600; }
+    main { padding: 18px 28px 32px; max-width: 1480px; }
+    footer { color: var(--ink-2); font-size: 12px; padding: 0 28px 24px; }
+
+    .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+    .btn { font: inherit; font-weight: 600; padding: 6px 14px; border-radius: 6px; cursor: pointer;
+           border: 1px solid var(--btn); background: var(--btn); color: var(--btn-ink); }
+    .btn.secondary { background: var(--surface); color: var(--ink); border-color: var(--border); }
+    .btn:disabled { opacity: .55; cursor: progress; }
+    .status { color: var(--ink-2); }
+    .status.err { color: var(--ink); font-weight: 600; }
+    .toolbar .links { margin-left: auto; color: var(--ink-2); font-size: 13px; }
+    .notice { display: flex; gap: 10px; align-items: flex-start; border-radius: 8px; padding: 9px 12px;
+              margin-bottom: 12px; border: 1px solid var(--border); }
+    .notice .ic { margin-top: 3px; }
+    .notice.st-critical { background: var(--tint-critical); }
+    .notice.st-warning { background: var(--tint-warning); }
+    .notice .grow { flex: 1; }
+
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px; }
+    .kpi .label { color: var(--ink-2); font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+    .kpi .value { font-size: 28px; font-weight: 650; line-height: 1.25; }
+    .kpi .sub { color: var(--ink-2); font-size: 12px; }
+
+    .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin: 18px 0 16px; overflow-x: auto; }
+    .tabs [role="tab"] { font: inherit; font-weight: 600; background: none; border: 0; color: var(--ink-2);
+                         padding: 8px 14px; border-bottom: 2px solid transparent; cursor: pointer; white-space: nowrap; }
+    .tabs [role="tab"]:hover { color: var(--ink); }
+    .tabs [role="tab"][aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
+    .tabs .n { font-weight: 500; color: var(--ink-2); margin-left: 4px; }
+    .js [role="tabpanel"]:not(.is-active) { display: none; }
+
+    .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
+    @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+            margin-bottom: 16px; }
+    .card h2 { font-size: 15px; margin: 0; font-weight: 650; }
+    .card .subtitle { color: var(--ink-2); font-size: 12.5px; margin: 2px 0 12px; }
+    .card.flush { padding: 0; }
+    .card.flush > .head { padding: 14px 16px 0; }
+    .empty { color: var(--ink-2); padding: 10px 0; }
+
+    .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12.5px; color: var(--ink-2); margin-bottom: 6px; }
+    .legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px;
+                  vertical-align: -1px; }
+    .sw.c-not_started, .dot.c-not_started { background: var(--cat-not_started); }
+    .sw.c-in_progress, .dot.c-in_progress { background: var(--cat-in_progress); }
+    .sw.c-closing, .dot.c-closing { background: var(--cat-closing); }
+
+    /* Workload meter list: one thin segmented bar per member on a shared scale. */
+    .meters { list-style: none; margin: 0; padding: 0; }
+    .meter-row { display: grid; grid-template-columns: minmax(130px, 190px) minmax(0, 1fr) 28px minmax(96px, 150px);
+                 gap: 12px; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--grid); }
+    .meter-row:last-child { border-bottom: 0; }
+    .meter-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .meter-name a { color: var(--ink); font-weight: 600; }
+    .meter-name .role { color: var(--ink-2); font-size: 12px; margin-left: 6px; }
+    .meter { display: flex; gap: 2px; height: 24px; width: calc(var(--w) * 1%); min-width: 6px; }
+    .seg { flex: var(--n) 1 0; min-width: 6px; position: relative; }
+    .seg::before { content: ""; position: absolute; left: 0; right: 0; top: 8px; height: 8px; background: var(--c); }
+    .seg:first-child::before { border-top-left-radius: 999px; border-bottom-left-radius: 999px; }
+    .seg:last-child::before { border-top-right-radius: 999px; border-bottom-right-radius: 999px; }
+    .meter:hover .seg:not(:hover)::before { opacity: .45; }
+    .meter-total { text-align: right; font-weight: 600; }
+    .meter-flags { font-size: 12px; color: var(--ink-2); display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .meter-row.unassigned .meter-name a { font-style: italic; font-weight: 500; }
+
+    /* Horizon bar list: one bar per target-date bucket, baseline on the left, 4px rounded data end. */
+    .bars { list-style: none; margin: 0; padding: 0; }
+    .bar-row { display: grid; grid-template-columns: 196px minmax(0, 1fr) 28px; gap: 10px;
+               align-items: center; padding: 3px 0; }
+    .bar-label { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink); white-space: nowrap; }
+    .bar-label .ic { visibility: hidden; }
+    .bar-row[data-status] .bar-label .ic { visibility: visible; }
+    .bar-track { height: 24px; border-left: 1px solid var(--baseline); display: flex; align-items: center; }
+    .bar { height: 14px; width: calc(var(--w) * 1%); background: var(--series-1); border-radius: 0 4px 4px 0; }
+    .bar.st-critical { background: var(--status-critical); }
+    .bar.st-warning { background: var(--status-warning); }
+    .bar.st-serious { background: var(--status-serious); }
+    .bar-value { text-align: right; font-weight: 600; }
+
+    .alert-list { list-style: none; margin: 0; padding: 0; }
+    .alert-list li { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; padding: 7px 0; align-items: start;
+                     border-bottom: 1px solid var(--grid); }
+    .alert-list li:last-child { border-bottom: 0; }
+    .alert-list .who { font-weight: 600; }
+    .sev { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+    .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 1px 7px; margin: 1px 4px 1px 0;
+             border: 1px solid var(--border); border-radius: 999px; background: var(--surface); white-space: nowrap; }
+    .change-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 4px 14px;
+                   margin: 10px 0 0; }
+    @media (max-width: 640px) { .change-grid { grid-template-columns: minmax(0, 1fr) auto; } }
+    .change-grid dt { color: var(--ink-2); }
+    .change-grid dd { margin: 0; text-align: right; font-weight: 600; }
+
+    .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 16px;
+               border-bottom: 1px solid var(--border); }
+    .filters input, .filters select { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 6px;
+                                      border: 1px solid var(--border); background: var(--surface); color: var(--ink); }
+    .filters input[type="search"] { flex: 1 1 220px; min-width: 180px; }
+    .filters .count { margin-left: auto; color: var(--ink-2); font-size: 12.5px; white-space: nowrap; }
+    .filters .btn { padding: 4px 10px; font-size: 13px; }
+
+    .table-wrap { overflow-x: auto; }
+    table.data { border-collapse: collapse; width: 100%; }
+    table.data th, table.data td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--grid);
+                                   vertical-align: top; }
+    table.data th { font-size: 12px; color: var(--ink-2); font-weight: 600; white-space: nowrap; background: var(--surface); }
+    table.data td.num, table.data th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    table.data tbody tr:hover { background: var(--hover); }
+    table.data tbody tr:last-child td { border-bottom: 0; }
+    tr.missing td:first-child { box-shadow: inset 3px 0 0 var(--status-serious); }
+    button.sort { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer;
+                  display: inline-flex; align-items: center; gap: 4px; }
+    button.sort::after { content: "↕"; opacity: .35; font-size: 11px; }
+    th[aria-sort="ascending"] button.sort::after { content: "↑"; opacity: 1; }
+    th[aria-sort="descending"] button.sort::after { content: "↓"; opacity: 1; }
+    th.num button.sort { flex-direction: row-reverse; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+    .tag { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 700; letter-spacing: .02em; }
+    .note { font-size: 12px; color: var(--ink-2); display: flex; align-items: center; gap: 4px; }
+    .field { font-size: 12px; color: var(--ink-2); }
+    .role-chip { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 4px; background: var(--chip); }
+    .no-rows { padding: 14px 16px; color: var(--ink-2); }
+
+    #tip { position: absolute; z-index: 50; max-width: 340px; background: var(--ink); color: var(--surface);
+           padding: 6px 9px; border-radius: 6px; font-size: 12.5px; line-height: 1.4; pointer-events: none;
+           box-shadow: 0 4px 16px rgba(0, 0, 0, .2); }
+    @media (forced-colors: active) {
+      .seg::before, .bar, .sw, .dot { forced-color-adjust: none; border: 1px solid CanvasText; }
+    }
   </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <symbol id="i-critical" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7.5" fill="currentColor"/>
+    <path d="M8 4v5M8 11.6v.4" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-warning" viewBox="0 0 16 16"><path d="M8 1.2 15.3 14.4H.7Z" fill="currentColor" stroke="currentColor"
+    stroke-linejoin="round"/><path d="M8 6v4M8 12.1v.3" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-serious" viewBox="0 0 16 16"><path d="M8 .6 15.4 8 8 15.4.6 8Z" fill="currentColor"/>
+    <path d="M8 4.6v4.2M8 11.2v.3" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-good" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7.5" fill="currentColor"/>
+    <path d="m4.6 8.2 2.3 2.3 4.5-4.7" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"
+      stroke-linejoin="round"/></symbol>
+</svg>
+{% macro icon(status) %}<svg class="ic st-{{ status }}" aria-hidden="true"><use href="#i-{{ status }}"/></svg>{% endmacro %}
+{% macro sev(a) %}<span class="sev st-{{ a.status }}">{{ icon(a.status) }}{{ a.severity_label }}</span>{% endmacro %}
+{% macro sort_th(label, type='text', num=False) %}<th{% if num %} class="num"{% endif %} aria-sort="none"><button type="button" class="sort" data-type="{{ type }}">{{ label }}</button></th>{% endmacro %}
+
 <header>
   <h1>Delivery Governance Engine</h1>
   <div class="scope">
@@ -71,11 +206,11 @@
     Area <code>{{ cfg.ado.area_path }}</code>{% if cfg.ado.include_sub_areas %} (incl. sub-areas){% endif %}
   </div>
   <div class="chips">
-    <span class="chip {{ llm.mode }}" title="LLM used only for Circleback JSON extraction">
+    <span class="chip" title="The LLM is used only for Circleback JSON extraction">
       LLM: <b>{{ llm.provider }}</b> / {{ llm.model }} · {{ 'Local' if llm.mode == 'local' else 'External API' }}
       {% if llm.mode == 'external' %}· emails {{ 'redacted' if llm.redact_emails else 'NOT redacted' }}{% endif %}
     </span>
-    <span class="chip {{ 'send' if mode.key == 'leave_send' else '' }}">Mode: <b>{{ mode.label }}</b></span>
+    <span class="chip">{% if mode.key == 'leave_send' %}{{ icon('critical') }}{% endif %}Mode: <b>{{ mode.label }}</b></span>
     <span class="chip">Snapshot: <b>{{ snapshot_date or 'none yet' }}</b></span>
     <span class="chip">Today ({{ cfg.lead.timezone }}): {{ today }}</span>
   </div>
@@ -83,83 +218,298 @@
 
 <main>
   <div class="toolbar">
-    <button type="button" data-action="/api/sync/ado">Sync ADO</button>
+    <button type="button" class="btn" data-action="/api/sync/ado /api/drift/evaluate"
+            data-steps="Syncing ADO|Evaluating drift">Sync ADO</button>
+    {% if snapshot_date %}
+    <button type="button" class="btn secondary" data-action="/api/drift/evaluate"
+            data-steps="Evaluating drift">Evaluate drift</button>
+    {% endif %}
     <span id="action-status" class="status" role="status" aria-live="polite"></span>
+    {% if has_digest %}
+    <span class="links">Latest digest:
+      <a href="/api/digest/latest?format=html" target="_blank" rel="noopener">HTML</a> ·
+      <a href="/api/digest/latest?format=md" target="_blank" rel="noopener">Markdown</a> ·
+      <a href="/api/digest/latest?format=json" target="_blank" rel="noopener">JSON</a></span>
+    {% endif %}
   </div>
 
   {% if last_run and last_run.status == 'failed' %}
-    <div class="err-box">Last ADO sync failed at {{ last_run.finished_at }}: {{ last_run.error }}</div>
+    <div class="notice st-critical" role="alert">{{ icon('critical') }}<div class="grow">Last ADO sync failed at {{ last_run.finished_at }}: {{ last_run.error }}</div></div>
   {% endif %}
   {% if last_run and last_run.summary and last_run.summary.warnings %}
-    {% for w in last_run.summary.warnings %}<div class="warn-box">{{ w }}</div>{% endfor %}
+    {% for w in last_run.summary.warnings %}<div class="notice st-warning">{{ icon('warning') }}<div class="grow">{{ w }}</div></div>{% endfor %}
   {% endif %}
 
-  <div class="cards">
-    <div class="card"><div class="label">Discovered teams</div><div class="value">{{ teams|length }}</div></div>
-    <div class="card"><div class="label">Roster members</div><div class="value">{{ roster|length }}</div></div>
-    <div class="card"><div class="label">Active work items</div><div class="value">{{ items|length }}</div></div>
-    <div class="card {{ 'alert' if missing_count else '' }}"><div class="label">Missing target dates</div>
-      <div class="value">{{ missing_count }}</div></div>
-    <div class="card"><div class="label">Unassigned items</div><div class="value">{{ unassigned_count }}</div></div>
-  </div>
-
-  {% if not snapshot_date %}
-    <section><div class="empty">No ADO snapshot yet. Click <b>Sync ADO</b> to discover the roster for this Area Path.</div></section>
+  {% if not view %}
+  <div class="card"><div class="empty">No ADO snapshot yet. Click <b>Sync ADO</b> to discover the roster for this Area Path.</div></div>
   {% else %}
-  <section>
-    <h2>Discovered roster <span class="count">({{ roster|length }})</span></h2>
-    {% if roster %}
-    <div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Source</th><th>Teams</th><th class="num">Active items</th></tr></thead>
-      <tbody>
-      {% for m in roster %}
-        <tr>
-          <td>{{ m.display_name }}</td>
-          <td class="muted">{{ m.email }}</td>
-          <td><span class="role">{{ m.role }}</span></td>
-          <td>{{ m.source }}</td>
-          <td>{{ m.teams|join(', ') if m.teams else '·' }}</td>
-          <td class="num">{{ m.active_item_count }}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table></div>
-    {% else %}<div class="empty">No members discovered.</div>{% endif %}
+  {% set drift = view.drift %}
+  {% if not drift.evaluated or drift.stale %}
+    <div class="notice st-warning">{{ icon('warning') }}<div class="grow">
+      {% if not drift.evaluated %}Drift has not been evaluated for snapshot {{ snapshot_date }} yet, so no alerts are shown.
+      {% else %}Snapshot {{ snapshot_date }} was re-synced after the last drift evaluation ({{ drift.evaluated_at }}); alerts may be out of date.{% endif %}
+      Click <b>Evaluate drift</b>.</div></div>
+  {% endif %}
+
+  <section class="kpis" aria-label="Key figures">
+    {% for k in view.kpis %}
+    <div class="kpi{% if k.status %} st-{{ k.status }}{% endif %}">
+      <div class="label">{% if k.status %}{{ icon(k.status) }}{% endif %}{{ k.label }}</div>
+      <div class="value">{{ k.value }}</div>
+      <div class="sub">{{ k.sub }}</div>
+    </div>
+    {% endfor %}
   </section>
 
-  <section>
-    <h2>Baseline audit: active work items <span class="count">({{ items|length }}, {{ missing_count }} missing target date)</span></h2>
-    {% if items %}
-    <div class="table-wrap"><table>
-      <thead><tr><th>ID</th><th>Title</th><th>Type</th><th>State</th><th>Assignee</th>
-        <th class="num">Remaining</th><th>Target date</th><th>Last changed (UTC)</th></tr></thead>
-      <tbody>
-      {% for i in items %}
-        <tr class="{{ 'missing' if not i.target_date else '' }}">
-          <td><a href="{{ workitem_url }}{{ i.work_item_id }}" target="_blank" rel="noopener">{{ i.work_item_id }}</a></td>
-          <td>{{ i.title }}</td>
-          <td>{{ i.work_item_type }}</td>
-          <td>{{ i.state }}</td>
-          <td>{{ i.assigned_to_name or '·' }}{% if not i.assigned_to_email %} <span class="muted">(unassigned)</span>{% endif %}</td>
-          <td class="num">{{ '%g'|format(i.remaining_work) if i.remaining_work is not none else '·' }}</td>
-          <td>{% if i.target_date %}{{ i.target_date }} <span class="muted" title="{{ i.target_date_field }}">({{ i.target_date_field.rsplit('.', 1)[-1] }})</span>
-              {% else %}<span class="missing-tag">MISSING</span>{% endif %}</td>
-          <td class="muted">{{ (i.changed_date or '')[:16]|replace('T', ' ') }}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table></div>
-    {% else %}<div class="empty">No active work items under this Area Path.</div>{% endif %}
+  <nav class="tabs" role="tablist" aria-label="Dashboard views">
+    <button type="button" role="tab" id="tab-overview" data-tab="overview" aria-controls="panel-overview" aria-selected="true">Overview</button>
+    <button type="button" role="tab" id="tab-items" data-tab="items" aria-controls="panel-items" aria-selected="false" tabindex="-1">Work items<span class="n">{{ view['items']|length }}</span></button>
+    <button type="button" role="tab" id="tab-team" data-tab="team" aria-controls="panel-team" aria-selected="false" tabindex="-1">Team<span class="n">{{ view.members|length }}</span></button>
+    <button type="button" role="tab" id="tab-drift" data-tab="drift" aria-controls="panel-drift" aria-selected="false" tabindex="-1">Drift &amp; changes<span class="n">{{ view.alerts|length }}</span></button>
+  </nav>
+
+  {# ============================================================== Overview #}
+  <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" class="is-active">
+    <div class="cols">
+      <div>
+        <div class="card">
+          <h2>Team workload</h2>
+          <p class="subtitle">Active work items per member by workflow stage, on a shared scale (max {{ view.workload_scale }}). Click a name to filter the work items.</p>
+          <div class="legend" aria-hidden="true">
+            {% for key, label in view.categories %}<span><span class="sw c-{{ key }}"></span>{{ label }}</span>{% endfor %}
+          </div>
+          {% if view.workload %}
+          <ul class="meters">
+            {% for m in view.workload %}
+            <li class="meter-row{% if m.unassigned %} unassigned{% endif %}">
+              <div class="meter-name"><a href="#items?assignee={{ (m.email or 'unassigned')|urlencode }}">{{ m.display_name }}</a>{% if m.role %}<span class="role">{{ m.role }}</span>{% endif %}</div>
+              <div class="meter" style="--w: {{ m.width_pct }}">
+                {% for s in m.segments %}<span class="seg" tabindex="0" role="img" aria-label="{{ s.tip }}" data-tip="{{ s.tip }}" style="--n: {{ s.count }}; --c: var(--cat-{{ s.key }})"></span>{% endfor %}
+              </div>
+              <div class="meter-total">{{ m.total }}</div>
+              <div class="meter-flags">{% if m.alert_count %}<span class="sev st-{{ 'critical' if m.high_count else 'warning' }}" data-tip="{{ m.alert_phrase }}" tabindex="0">{{ icon('critical' if m.high_count else 'warning') }}{{ m.alert_count }} alert{{ '' if m.alert_count == 1 else 's' }}</span>{% endif %}</div>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}<div class="empty">No active work items.</div>{% endif %}
+          {% if view.excluded_count %}<p class="subtitle" style="margin:10px 0 0">{{ view.excluded_count }} item{{ '' if view.excluded_count == 1 else 's' }} assigned to excluded identities (<code>ado.exclude_emails</code>) are not charted.</p>{% endif %}
+        </div>
+        <div class="card">
+          <h2>Changes since {{ drift.previous_snapshot_date or 'the previous snapshot' }}</h2>
+          {% if drift.previous_snapshot_date %}
+          {% set c = view.change_summary %}
+          <dl class="change-grid">
+            <dt>State transitions</dt><dd>{{ c.transitions }}</dd>
+            <dt>New items</dt><dd>{{ c.new }}</dd>
+            <dt>Closed or left the area</dt><dd>{{ c.removed }}</dd>
+            <dt>Reassigned</dt><dd>{{ c.reassigned }}</dd>
+            <dt>Remaining work burned</dt><dd>{{ '%g'|format(c.burned) }}h</dd>
+            <dt>Remaining work added</dt><dd>{{ '%g'|format(c.added) }}h</dd>
+          </dl>
+          {% else %}<div class="empty">This is the first snapshot; changes appear after the next sync on a later day.</div>{% endif %}
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <h2>Delivery horizon</h2>
+          <p class="subtitle">Active items by target date, in working days from {{ snapshot_date }}.</p>
+          <ul class="bars">
+            {% for h in view.horizon %}
+            <li class="bar-row"{% if h.status %} data-status="{{ h.status }}"{% endif %}>
+              <a class="bar-label" href="#items?horizon={{ h.key }}">{{ icon(h.status or 'warning') }}{{ h.label }}</a>
+              <div class="bar-track">{% if h.count %}<div class="bar{% if h.status %} st-{{ h.status }}{% endif %}" style="--w: {{ h.pct }}" tabindex="0" data-tip="{{ h.label }}: {{ h.count }} item{{ '' if h.count == 1 else 's' }}"></div>{% endif %}</div>
+              <div class="bar-value">{{ h.count }}</div>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
+
+        <div class="card">
+          <h2>Needs attention</h2>
+          {% if view.attention %}
+          <ul class="alert-list">
+            {% for a in view.attention %}
+            <li>{{ sev(a) }}<div><span class="who">{{ a.member_name }}</span> · {{ a.type_label }}{% if a.work_item_id %} · <a href="{{ workitem_url }}{{ a.work_item_id }}" target="_blank" rel="noopener">#{{ a.work_item_id }}</a>{% endif %}<div class="muted">{{ a.summary }}</div></div></li>
+            {% endfor %}
+          </ul>
+          {% if view.alerts|length > view.attention|length %}<p class="subtitle" style="margin:8px 0 0"><a href="#drift">All {{ view.alerts|length }} alerts</a></p>{% endif %}
+          {% elif drift.evaluated %}<div class="empty">{{ icon('good') }} No drift alerts for this snapshot.</div>
+          {% else %}<div class="empty">Not evaluated yet.</div>{% endif %}
+        </div>
+      </div>
+    </div>
   </section>
 
-  <section>
-    <h2>Teams mapped to this Area Path <span class="count">({{ teams|length }})</span></h2>
-    {% if teams %}
-    <div class="table-wrap"><table>
-      <thead><tr><th>Team</th><th>Matched area values</th></tr></thead>
-      <tbody>{% for t in teams %}<tr><td>{{ t.team_name }}</td><td class="muted">{{ t.matched_values|join(', ') }}</td></tr>{% endfor %}</tbody>
-    </table></div>
-    {% else %}<div class="empty">No ADO team settings map to this Area Path; the roster comes from assignees only.</div>{% endif %}
+  {# ============================================================== Work items #}
+  <section id="panel-items" role="tabpanel" aria-labelledby="tab-items">
+    <div class="card flush">
+      <div class="filters" data-filters="items-table" data-hash="items" role="search" aria-label="Filter work items">
+        <input type="search" data-filter="q" data-match="text" placeholder="Search ID, title, assignee…" aria-label="Search work items">
+        <select data-filter="state" aria-label="State"><option value="">All states</option>
+          {% for s, n in view.filters.states %}<option value="{{ s|lower }}">{{ s }} ({{ n }})</option>{% endfor %}</select>
+        <select data-filter="type" aria-label="Type"><option value="">All types</option>
+          {% for t, n in view.filters.types %}<option value="{{ t|lower }}">{{ t }} ({{ n }})</option>{% endfor %}</select>
+        <select data-filter="assignee" aria-label="Assignee"><option value="">All assignees</option>
+          {% if view.filters.has_unassigned %}<option value="unassigned">Unassigned</option>{% endif %}
+          {% for key, name in view.filters.assignees %}<option value="{{ key }}">{{ name }}</option>{% endfor %}</select>
+        <select data-filter="horizon" aria-label="Target date"><option value="">Any target date</option>
+          {% for key, label in view.filters.horizons %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+        <select data-filter="alerts" data-match="tokens" aria-label="Alerts"><option value="">Any alert state</option>
+          {% for key, label in view.filters.alerts %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+        <button type="button" class="btn secondary" data-reset>Reset</button>
+        <span class="count" data-count aria-live="polite"></span>
+      </div>
+      {% if view['items'] %}
+      <div class="table-wrap">
+        <table class="data sortable" id="items-table">
+          <thead><tr>
+            {{ sort_th('ID', 'num', True) }}{{ sort_th('Title') }}{{ sort_th('Type') }}{{ sort_th('State') }}{{ sort_th('Assignee') }}
+            {{ sort_th('Remaining (h)', 'num', True) }}{{ sort_th('Target date') }}{{ sort_th('Idle (wd)', 'num', True) }}{{ sort_th('Alerts', 'num') }}
+          </tr></thead>
+          <tbody>
+          {% for i in view['items'] %}
+            {% set ins = i.insight %}
+            <tr{% if not i.target_date %} class="missing"{% endif %} data-q="{{ i.search }}" data-state="{{ i.state|lower }}"
+                data-type="{{ i.work_item_type|lower }}" data-assignee="{{ i.assignee_key }}" data-horizon="{{ ins.horizon }}"
+                data-alerts="{{ ins.alerts|join('|') }}">
+              <td class="num" data-sort="{{ i.work_item_id }}"><a href="{{ workitem_url }}{{ i.work_item_id }}" target="_blank" rel="noopener">{{ i.work_item_id }}</a></td>
+              <td>{{ i.title }}</td>
+              <td>{{ i.work_item_type }}</td>
+              <td data-sort="{{ i.state }}"><span class="dot c-{{ ins.state_category }}" aria-hidden="true"></span>{{ i.state }}</td>
+              <td data-sort="{{ i.assigned_to_name or '' }}">{% if i.assigned_to_email %}{{ i.assigned_to_name }}{% else %}<span class="muted">Unassigned</span>{% endif %}</td>
+              <td class="num" data-sort="{{ i.remaining_work if i.remaining_work is not none else '' }}">{{ '%g'|format(i.remaining_work) if i.remaining_work is not none else '–' }}</td>
+              <td data-sort="{{ i.target_date or '' }}">
+                {% if i.target_date %}{{ i.target_date }}{% if i.target_date_field %} <span class="field" title="{{ i.target_date_field }}">{{ i.target_date_field.rsplit('.', 1)[-1] }}</span>{% endif %}
+                  {% if ins.target_note %}<div class="note">{% if ins.horizon in ('overdue', 'due_soon') %}{{ icon('critical' if ins.horizon == 'overdue' else 'warning') }}{% endif %}{{ ins.target_note }}</div>{% endif %}
+                {% else %}<span class="tag st-serious">{{ icon('serious') }}MISSING</span>{% endif %}
+              </td>
+              <td class="num" data-sort="{{ ins.idle_working_days }}" title="Working days since the last ADO change ({{ ins.last_activity }})">{{ ins.idle_working_days }}</td>
+              <td data-sort="{{ ins.alert_rank }}">{% for a in i.alerts %}<span class="badge st-{{ a.status }}" tabindex="0" data-tip="{{ a.severity_label }}: {{ a.summary }}">{{ icon(a.status) }}{{ a.type_label }}</span>{% endfor %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="no-rows" id="items-table-empty" hidden>No work items match these filters.</div>
+      {% else %}<div class="no-rows">No active work items under this Area Path.</div>{% endif %}
+    </div>
+    <p class="muted" style="font-size:12px">Idle (wd) counts working days (Mon–Fri minus configured holidays) since the item's last ADO change. Stage colours: {% for key, label in view.categories %}<span class="dot c-{{ key }}" aria-hidden="true"></span>{{ label }}{% if not loop.last %} · {% endif %}{% endfor %}.</p>
+  </section>
+
+  {# ============================================================== Team #}
+  <section id="panel-team" role="tabpanel" aria-labelledby="tab-team">
+    <div class="card flush">
+      <div class="head"><h2>Discovered roster</h2>
+        <p class="subtitle">Members of the ADO teams mapped to this Area Path, plus assignees of its active items, minus <code>ado.exclude_emails</code>. This table is the data behind the workload chart.</p></div>
+      <div class="filters" data-filters="team-table" role="search" aria-label="Filter team">
+        <input type="search" data-filter="q" data-match="text" placeholder="Search name or email…" aria-label="Search team">
+        <select data-filter="role" aria-label="Role"><option value="">All roles</option>
+          {% for r in ['Dev', 'QA', 'Member'] %}<option value="{{ r|lower }}">{{ r }}</option>{% endfor %}</select>
+        <span class="count" data-count aria-live="polite"></span>
+      </div>
+      {% if view.members %}
+      <div class="table-wrap">
+        <table class="data sortable" id="team-table">
+          <thead><tr>
+            {{ sort_th('Name') }}{{ sort_th('Role') }}{{ sort_th('Source') }}{{ sort_th('Teams') }}
+            {% for key, label in view.categories %}{{ sort_th(label, 'num', True) }}{% endfor %}
+            {{ sort_th('Total', 'num', True) }}{{ sort_th('New since prev.', 'num', True) }}{{ sort_th('Max idle (wd)', 'num', True) }}{{ sort_th('Alerts', 'num', True) }}
+          </tr></thead>
+          <tbody>
+          {% for m in view.members %}
+            <tr data-q="{{ (m.display_name ~ ' ' ~ m.email)|lower }}" data-role="{{ m.role|lower }}">
+              <td data-sort="{{ m.display_name }}"><a href="#items?assignee={{ m.email|urlencode }}">{{ m.display_name }}</a><div class="muted" style="font-size:12px">{{ m.email }}</div></td>
+              <td><span class="role-chip">{{ m.role }}</span></td>
+              <td>{{ m.source }}</td>
+              <td>{{ m.teams|join(', ') if m.teams else '–' }}</td>
+              {% for key, label in view.categories %}<td class="num">{{ m.by_category[key] }}</td>{% endfor %}
+              <td class="num">{{ m.total }}</td>
+              <td class="num" data-sort="{{ m.newly_assigned|length }}">{% if drift.previous_snapshot_date %}{{ m.newly_assigned|length }}{% else %}–{% endif %}</td>
+              <td class="num" data-sort="{{ m.max_idle if m.max_idle is not none else '' }}">{{ m.max_idle if m.max_idle is not none else '–' }}</td>
+              <td class="num" data-sort="{{ m.alert_count }}">{% if m.alert_count %}<span class="sev st-{{ 'critical' if m.high_count else 'warning' }}" data-tip="{{ m.alert_phrase }}" tabindex="0">{{ icon('critical' if m.high_count else 'warning') }}{{ m.alert_count }}</span>{% else %}0{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="no-rows" id="team-table-empty" hidden>No members match these filters.</div>
+      {% else %}<div class="no-rows">No members discovered.</div>{% endif %}
+    </div>
+
+    <div class="card flush">
+      <div class="head"><h2>Teams mapped to this Area Path</h2><p class="subtitle">ADO team settings whose area values match <code>{{ cfg.ado.area_path }}</code>.</p></div>
+      {% if teams %}
+      <div class="table-wrap"><table class="data">
+        <thead><tr><th>Team</th><th>Matched area values</th></tr></thead>
+        <tbody>{% for t in teams %}<tr><td>{{ t.team_name }}</td><td class="muted">{{ t.matched_values|join(', ') }}</td></tr>{% endfor %}</tbody>
+      </table></div>
+      {% else %}<div class="no-rows">No ADO team settings map to this Area Path; the roster comes from assignees only.</div>{% endif %}
+    </div>
+  </section>
+
+  {# ============================================================== Drift & changes #}
+  <section id="panel-drift" role="tabpanel" aria-labelledby="tab-drift">
+    <div class="card flush">
+      <div class="head"><h2>Drift alerts</h2>
+        <p class="subtitle">
+          {% if drift.evaluated %}Evaluated {{ drift.evaluated_at }} for snapshot {{ snapshot_date }}{% if drift.previous_snapshot_date %} (previous {{ drift.previous_snapshot_date }}{% if drift.wip_baseline_date %}, WIP baseline {{ drift.wip_baseline_date }}{% endif %}){% endif %}.{% else %}Not evaluated for snapshot {{ snapshot_date }} yet.{% endif %}
+          Rules: stall ≥ {{ view.thresholds.stall_days_limit }} working days without ADO activity on a committed item; WIP +{{ view.thresholds.max_new_unplanned_items }} active items over {{ view.thresholds.wip_lookback_working_days }} working days while existing work is stuck; deadline within {{ view.thresholds.deadline_warning_days }} working days (overdue is high).
+        </p></div>
+      {% if view.alerts %}
+      <div class="filters" data-filters="alerts-table" role="search" aria-label="Filter alerts">
+        <select data-filter="type" aria-label="Alert type"><option value="">All types</option>
+          {% for key, label in view.filters.alert_types %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+        <select data-filter="severity" aria-label="Severity"><option value="">All severities</option>
+          <option value="high">High</option><option value="medium">Medium</option></select>
+        <select data-filter="member" aria-label="Member"><option value="">All members</option>
+          {% for key, name in view.filters.alert_members %}<option value="{{ key|lower }}">{{ name }}</option>{% endfor %}</select>
+        <span class="count" data-count aria-live="polite"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data sortable" id="alerts-table">
+          <thead><tr>{{ sort_th('Severity', 'num') }}{{ sort_th('Type') }}{{ sort_th('Member') }}{{ sort_th('Work item', 'num') }}<th>Finding</th></tr></thead>
+          <tbody>
+          {% for a in view.alerts %}
+            <tr data-type="{{ a.type }}" data-severity="{{ a.severity }}" data-member="{{ (a.member_email or 'unassigned')|lower }}">
+              <td data-sort="{{ a.rank }}">{{ sev(a) }}</td>
+              <td>{{ a.type_label }}</td>
+              <td>{{ a.member_name }}</td>
+              <td data-sort="{{ a.work_item_id or '' }}">{% if a.work_item_id %}<a href="{{ workitem_url }}{{ a.work_item_id }}" target="_blank" rel="noopener">#{{ a.work_item_id }}</a> {{ a.work_item_title }}{% else %}<span class="muted">Member-level</span>{% endif %}</td>
+              <td>{{ a.summary }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="no-rows" id="alerts-table-empty" hidden>No alerts match these filters.</div>
+      {% elif drift.evaluated %}<div class="no-rows">{{ icon('good') }} No drift alerts for this snapshot.</div>
+      {% else %}<div class="no-rows">Click <b>Evaluate drift</b> to compute alerts and the daily digest.</div>{% endif %}
+    </div>
+
+    {% set dl = view.delta %}
+    <div class="card flush">
+      <div class="head"><h2>Changes since {{ dl.previous_snapshot_date or 'the previous snapshot' }}</h2>
+        <p class="subtitle">Day-over-day comparison of the stored ADO snapshots.</p></div>
+      {% if not dl.previous_snapshot_date %}
+        <div class="no-rows">This is the first snapshot; changes appear after the next sync on a later day.</div>
+      {% elif not (dl.state_transitions or dl.remaining_work_changes or dl.new_items or dl.removed_items or dl.reassignments) %}
+        <div class="no-rows">No changes between {{ dl.previous_snapshot_date }} and {{ snapshot_date }}.</div>
+      {% else %}
+      <div class="table-wrap">
+        <table class="data sortable" id="changes-table">
+          <thead><tr>{{ sort_th('Change') }}{{ sort_th('Work item', 'num') }}{{ sort_th('Assignee') }}<th>From</th><th>To</th></tr></thead>
+          <tbody>
+          {% for t in dl.state_transitions %}<tr><td>State</td><td data-sort="{{ t.id }}"><a href="{{ workitem_url }}{{ t.id }}" target="_blank" rel="noopener">#{{ t.id }}</a> {{ t.title }}</td><td>{{ t.assignee_name or 'Unassigned' }}</td><td>{{ t.from_state }}</td><td>{{ t.to_state }}</td></tr>{% endfor %}
+          {% for r in dl.remaining_work_changes %}<tr><td>Remaining work</td><td data-sort="{{ r.id }}"><a href="{{ workitem_url }}{{ r.id }}" target="_blank" rel="noopener">#{{ r.id }}</a> {{ r.title }}</td><td>{{ r.assignee_name or 'Unassigned' }}</td><td>{{ '%gh'|format(r.from_remaining) if r.from_remaining is not none else '–' }}</td><td>{{ '%gh'|format(r.to_remaining) if r.to_remaining is not none else '–' }}</td></tr>{% endfor %}
+          {% for n in dl.new_items %}<tr><td>New item</td><td data-sort="{{ n.id }}"><a href="{{ workitem_url }}{{ n.id }}" target="_blank" rel="noopener">#{{ n.id }}</a> {{ n.title }}</td><td>{{ n.assignee_name or 'Unassigned' }}</td><td>–</td><td>{{ n.state }}</td></tr>{% endfor %}
+          {% for r in dl.removed_items %}<tr><td>Closed or left the area</td><td data-sort="{{ r.id }}">#{{ r.id }} {{ r.title }}</td><td>{{ r.assignee_name or 'Unassigned' }}</td><td>{{ r.state }}</td><td>–</td></tr>{% endfor %}
+          {% for r in dl.reassignments %}<tr><td>Reassigned</td><td data-sort="{{ r.id }}"><a href="{{ workitem_url }}{{ r.id }}" target="_blank" rel="noopener">#{{ r.id }}</a> {{ r.title }}</td><td>{{ r.assignee_name or 'Unassigned' }}</td><td>{{ r.from_name or 'Unassigned' }}</td><td>{{ r.assignee_name or 'Unassigned' }}</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div>
   </section>
   {% endif %}
 </main>
@@ -167,29 +517,203 @@
 <footer>
   v{{ version }} · Last sync:
   {% if last_run %}{{ last_run.status }} at {{ last_run.finished_at or last_run.started_at }}{% else %}never{% endif %}
-  · Roster discovered from Azure DevOps (no static roster) · Read-only ADO access
+  · Roster discovered from Azure DevOps (no static roster) · Read-only ADO access · Alerts are deterministic (no LLM)
 </footer>
 
+<div id="tip" role="tooltip" hidden></div>
+
 <script>
-  document.querySelectorAll("button[data-action]").forEach((btn) => {
+(() => {
+  "use strict";
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  /* ---------------------------------------------------------------- actions (POST, chained) */
+  const actionButtons = $$("button[data-action]");
+  actionButtons.forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const status = document.getElementById("action-status");
-      btn.disabled = true;
+      const status = $("#action-status");
+      const urls = btn.dataset.action.split(" ");
+      const steps = (btn.dataset.steps || "").split("|");
+      actionButtons.forEach((b) => { b.disabled = true; });
       status.className = "status";
-      status.textContent = "Running " + btn.textContent.trim() + "…";
       try {
-        const res = await fetch(btn.dataset.action, { method: "POST", headers: { Accept: "application/json" } });
-        const body = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(body.detail || ("HTTP " + res.status));
+        for (let i = 0; i < urls.length; i += 1) {
+          const step = steps[i] || "Running";
+          status.textContent = step + "…";
+          const res = await fetch(urls[i], { method: "POST", headers: { Accept: "application/json" } });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const detail = typeof body.detail === "string" ? body.detail : "HTTP " + res.status;
+            throw new Error(step + " failed: " + detail);
+          }
+        }
         status.textContent = "Done. Reloading…";
         window.location.reload();
       } catch (err) {
         status.className = "status err";
-        status.textContent = "Failed: " + err.message;
-        btn.disabled = false;
+        status.textContent = err.message;
+        actionButtons.forEach((b) => { b.disabled = false; });
       }
     });
   });
+
+  /* ---------------------------------------------------------------- filters (one row above each table) */
+  const filterBars = new Map();
+  function matches(raw, filter) {
+    const value = raw.toLocaleLowerCase();
+    if (filter.mode === "text") return value.includes(filter.value);
+    if (filter.mode === "tokens") {
+      const tokens = value ? value.split("|") : [];
+      if (filter.value === "any") return tokens.length > 0;
+      if (filter.value === "none") return tokens.length === 0;
+      return tokens.includes(filter.value);
+    }
+    return value === filter.value;
+  }
+  function setHash(name, query) {
+    history.replaceState(null, "", "#" + name + (query ? "?" + query : ""));
+  }
+  $$("[data-filters]").forEach((bar) => {
+    const table = document.getElementById(bar.dataset.filters);
+    if (!table) return;
+    const controls = $$("[data-filter]", bar);
+    const counter = $("[data-count]", bar);
+    const empty = document.getElementById(bar.dataset.filters + "-empty");
+    const query = () => {
+      const params = new URLSearchParams();
+      controls.forEach((c) => { if (c.value) params.set(c.dataset.filter, c.value); });
+      return params.toString();
+    };
+    const apply = () => {
+      const active = controls
+        .map((c) => ({ key: c.dataset.filter, mode: c.dataset.match || "exact",
+                       value: c.value.trim().toLocaleLowerCase() }))
+        .filter((f) => f.value);
+      const rows = Array.from(table.tBodies[0].rows);
+      let shown = 0;
+      rows.forEach((row) => {
+        const ok = active.every((f) => matches(row.dataset[f.key] || "", f));
+        row.hidden = !ok;
+        if (ok) shown += 1;
+      });
+      if (counter) counter.textContent = shown === rows.length ? rows.length + " shown" : "Showing " + shown + " of " + rows.length;
+      if (empty) empty.hidden = shown !== 0;
+    };
+    const changed = () => { apply(); if (bar.dataset.hash) setHash(bar.dataset.hash, query()); };
+    controls.forEach((c) => c.addEventListener(c.tagName === "INPUT" ? "input" : "change", changed));
+    const reset = $("[data-reset]", bar);
+    if (reset) reset.addEventListener("click", () => { controls.forEach((c) => { c.value = ""; }); changed(); });
+    filterBars.set(bar.dataset.hash || bar.dataset.filters, { apply, controls, query });
+    apply();
+  });
+  function applyParams(name, params) {
+    const bar = filterBars.get(name);
+    if (!bar) return;
+    bar.controls.forEach((c) => {
+      const wanted = params.get(c.dataset.filter) || "";
+      c.value = wanted;
+      if (c.value !== wanted) c.value = "";  // not an option of this snapshot
+    });
+    bar.apply();
+  }
+
+  /* ---------------------------------------------------------------- sortable tables */
+  function sortRows(table, col, type, sign) {
+    const body = table.tBodies[0];
+    const keyOf = (row) => {
+      const cell = row.cells[col];
+      const raw = (cell.dataset.sort !== undefined ? cell.dataset.sort : cell.textContent).trim();
+      if (raw === "") return null;
+      return type === "num" ? Number(raw) : raw.toLocaleLowerCase();
+    };
+    const rows = Array.from(body.rows).map((row, i) => ({ row, i, k: keyOf(row) }));
+    rows.sort((a, b) => {
+      if (a.k === null || b.k === null) return (a.k === null) - (b.k === null) || a.i - b.i;  // blanks last
+      const c = type === "num" ? a.k - b.k : String(a.k).localeCompare(String(b.k), undefined, { numeric: true });
+      return c * sign || a.i - b.i;
+    });
+    rows.forEach(({ row }) => body.appendChild(row));
+  }
+  $$("table.sortable").forEach((table) => {
+    const heads = $$("thead th", table);
+    heads.forEach((th, col) => {
+      const btn = $("button.sort", th);
+      if (!btn) return;
+      btn.addEventListener("click", () => {
+        const dir = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending";
+        heads.forEach((h) => { if (h.hasAttribute("aria-sort")) h.setAttribute("aria-sort", "none"); });
+        th.setAttribute("aria-sort", dir);
+        sortRows(table, col, btn.dataset.type || "text", dir === "ascending" ? 1 : -1);
+      });
+    });
+  });
+
+  /* ---------------------------------------------------------------- tabs + #hash routing */
+  const tabs = $$('[role="tab"]');
+  function selectTab(name) {
+    const tab = tabs.find((t) => t.dataset.tab === name) || tabs[0];
+    if (!tab) return;
+    tabs.forEach((t) => {
+      const on = t === tab;
+      t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute("aria-controls")).classList.toggle("is-active", on);
+    });
+  }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => {
+      const bar = filterBars.get(tab.dataset.tab);
+      setHash(tab.dataset.tab, bar ? bar.query() : "");
+      selectTab(tab.dataset.tab);
+    });
+    tab.addEventListener("keydown", (event) => {
+      const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+      if (!step) return;
+      event.preventDefault();
+      const next = tabs[(index + step + tabs.length) % tabs.length];
+      next.click();
+      next.focus();
+    });
+  });
+  function route() {
+    const [name, query] = window.location.hash.slice(1).split("?");
+    selectTab(name || "overview");
+    if (name && query !== undefined) applyParams(name, new URLSearchParams(query));
+  }
+  window.addEventListener("hashchange", route);
+  route();
+
+  /* ---------------------------------------------------------------- tooltips (hover and focus; text only) */
+  const tip = $("#tip");
+  let tipFor = null;
+  function showTip(el) {
+    tipFor = el;
+    tip.textContent = el.dataset.tip;
+    tip.hidden = false;
+    const r = el.getBoundingClientRect();
+    const t = tip.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth;
+    const left = Math.min(Math.max(8, r.left + r.width / 2 - t.width / 2), vw - t.width - 8);
+    let top = r.top - t.height - 8;
+    if (top < 8) top = r.bottom + 8;
+    tip.style.left = left + window.scrollX + "px";
+    tip.style.top = top + window.scrollY + "px";
+  }
+  function hideTip() { tip.hidden = true; tipFor = null; }
+  document.addEventListener("pointerover", (event) => {
+    const el = event.target.closest("[data-tip]");
+    if (el && el !== tipFor) showTip(el);
+    else if (!el && tipFor) hideTip();
+  });
+  document.addEventListener("focusin", (event) => {
+    const el = event.target.closest("[data-tip]");
+    if (el) showTip(el);
+  });
+  document.addEventListener("focusout", hideTip);
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") hideTip(); });
+  window.addEventListener("scroll", hideTip, { passive: true });
+})();
 </script>
 </body>
 </html>

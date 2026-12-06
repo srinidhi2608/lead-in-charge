@@ -1,4 +1,4 @@
-"""FastAPI application: health, ADO sync API, and the server-rendered dashboard.
+"""FastAPI application: health, ADO sync, drift evaluation, digest APIs and the dashboard.
 
 Startup is fail-closed: an invalid ``lead-config.yaml`` (e.g. an online LLM provider without
 ``llm.allow_external_api: true``) raises during lifespan and the server refuses to start.
@@ -11,19 +11,21 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
-from urllib.parse import quote
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.templating import Jinja2Templates
 
 from app import __version__, db
 from app.clients.ado_client import AdoConfigurationError, AdoError
 from app.clients.tls import default_ssl_context, extra_ca_location, find_extra_ca_files
 from app.config import AppConfig, RuntimeSettings, Secrets, configure_logging, load_config
+from app.services import dashboard
+from app.services.delta_engine import RUN_TYPE as DRIFT_RUN_TYPE
+from app.services.delta_engine import NoSnapshotError, evaluate_drift, workitem_base_url
 from app.services.sync_service import SyncAlreadyRunning, run_ado_sync
 
 logger = logging.getLogger(__name__)
@@ -138,16 +140,34 @@ def create_app(
         return {"snapshot_date": snapshot_date, "teams": teams, "members": members}
 
     @app.get("/api/work-items/latest")
-    def work_items_latest(request: Request) -> dict[str, Any]:
+    def work_items_latest(
+        request: Request,
+        state: str | None = None,
+        type: str | None = None,  # noqa: A002 (public query parameter name)
+        assignee: str | None = Query(None, description="Email, or 'unassigned'"),
+        horizon: str | None = Query(None, description="overdue|due_soon|next_2_weeks|later|missing"),
+        alert: str | None = Query(None, description="any|none|stall|deadline_risk"),
+        q: str | None = Query(None, description="Text search over id, title and assignee"),
+        sort: dashboard.SortKey | None = None,
+        order: Literal["asc", "desc"] = "asc",
+    ) -> dict[str, Any]:
         ctx = _ctx(request)
         with db.session(ctx.db_path) as conn:
             snapshot_date = db.latest_snapshot_date(conn)
-            items = db.list_work_items(conn, snapshot_date) if snapshot_date else []
+            view = dashboard.build_view(conn, ctx.config, snapshot_date) if snapshot_date else None
+        rows = view["items"] if view else []
+        selected = dashboard.filter_items(
+            rows, state=state, work_item_type=type, assignee=assignee, horizon=horizon, alert=alert, q=q
+        )
+        if sort:
+            selected = dashboard.sort_items(selected, sort, descending=order == "desc")
+        hidden = ("alerts", "assignee_key", "search")
         return {
             "snapshot_date": snapshot_date,
-            "count": len(items),
-            "missing_target_date_count": sum(1 for i in items if not i["target_date"]),
-            "items": items,
+            "total": len(rows),
+            "count": len(selected),
+            "missing_target_date_count": sum(1 for i in rows if not i["target_date"]),
+            "items": [{k: v for k, v in r.items() if k not in hidden} for r in selected],
         }
 
     @app.get("/api/sync/runs")
@@ -156,16 +176,50 @@ def create_app(
         with db.session(ctx.db_path) as conn:
             return {"runs": db.recent_runs(conn, limit=max(1, min(limit, 200)))}
 
+    @app.post("/api/drift/evaluate")
+    def drift_evaluate(request: Request, snapshot_date: date | None = None) -> dict[str, Any]:
+        ctx = _ctx(request)
+        try:
+            summary = evaluate_drift(
+                ctx.config, ctx.db_path, snapshot_date=snapshot_date.isoformat() if snapshot_date else None
+            )
+        except NoSnapshotError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return summary.to_dict()
+
+    @app.get("/api/drift/alerts/latest")
+    def drift_alerts_latest(request: Request) -> dict[str, Any]:
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            snapshot_date = db.latest_snapshot_date(conn)
+            alerts = db.list_drift_alerts(conn, snapshot_date) if snapshot_date else []
+            run = db.latest_run(conn, DRIFT_RUN_TYPE, snapshot_date=snapshot_date) if snapshot_date else None
+            evaluated = run is not None
+        return {"snapshot_date": snapshot_date, "evaluated": evaluated, "count": len(alerts), "alerts": alerts}
+
+    @app.get("/api/digest/latest")
+    def digest_latest(request: Request, format: Literal["json", "md", "html"] = "json") -> Any:  # noqa: A002
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            digest = db.get_digest(conn)
+        if digest is None:
+            raise HTTPException(status_code=404, detail="No digest yet: run POST /api/drift/evaluate first.")
+        if format == "md":
+            return PlainTextResponse(digest["markdown"], media_type="text/markdown; charset=utf-8")
+        if format == "html":
+            return HTMLResponse(digest["html"])
+        return digest["payload"]
+
     @app.get("/", response_class=HTMLResponse)
-    def dashboard(request: Request) -> HTMLResponse:
+    def dashboard_page(request: Request) -> HTMLResponse:
         ctx = _ctx(request)
         cfg = ctx.config
         with db.session(ctx.db_path) as conn:
             snapshot_date = db.latest_snapshot_date(conn)
             teams = db.list_teams(conn, snapshot_date) if snapshot_date else []
-            roster = db.list_roster(conn, snapshot_date) if snapshot_date else []
-            items = db.list_work_items(conn, snapshot_date) if snapshot_date else []
-            runs = db.recent_runs(conn, run_type="ado_sync", limit=5)
+            view = dashboard.build_view(conn, cfg, snapshot_date) if snapshot_date else None
+            runs = db.recent_runs(conn, run_type="ado_sync", limit=1)
+            has_digest = db.get_digest(conn) is not None
         today = datetime.now(UTC).astimezone(cfg.tz).date()
         context = {
             "version": __version__,
@@ -175,15 +229,10 @@ def create_app(
             "today": today.isoformat(),
             "snapshot_date": snapshot_date,
             "teams": teams,
-            "roster": roster,
-            "items": items,
-            "missing_count": sum(1 for i in items if not i["target_date"]),
-            "unassigned_count": sum(1 for i in items if not i["assigned_to_email"]),
+            "view": view,
+            "has_digest": has_digest,
             "last_run": runs[0] if runs else None,
-            "workitem_url": (
-                f"{cfg.ado.base_url}/{quote(cfg.ado.organization, safe='')}/"
-                f"{quote(cfg.ado.project, safe='')}/_workitems/edit/"
-            ),
+            "workitem_url": workitem_base_url(cfg),
         }
         return TEMPLATES.TemplateResponse(request, "dashboard.html", context)
 

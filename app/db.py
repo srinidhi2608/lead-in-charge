@@ -92,6 +92,37 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "CREATE INDEX ix_wis_assignee ON work_item_snapshots (assigned_to_email, snapshot_date)",
         "CREATE INDEX ix_wis_item ON work_item_snapshots (work_item_id, snapshot_date)",
     ),
+    # 3: Phase 2, deterministic drift alerts and the Daily Lead Calibration Digest.
+    #    member_email '' = unassigned item; work_item_id 0 = member-level alert (e.g. WIP inflation).
+    #    Sentinels instead of NULL keep the UNIQUE key effective (SQLite treats NULLs as distinct).
+    (
+        """
+        CREATE TABLE drift_alerts (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            snapshot_date TEXT NOT NULL,
+            alert_type    TEXT NOT NULL CHECK (alert_type IN
+                              ('stall', 'wip_inflation', 'deadline_risk', 'focus_deviation', 'silent_slippage')),
+            severity      TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high')),
+            member_email  TEXT NOT NULL DEFAULT '',
+            work_item_id  INTEGER NOT NULL DEFAULT 0,
+            summary       TEXT NOT NULL,
+            details_json  TEXT NOT NULL,
+            created_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL,
+            UNIQUE (snapshot_date, alert_type, member_email, work_item_id)
+        )
+        """,
+        "CREATE INDEX ix_drift_alerts_member ON drift_alerts (member_email, snapshot_date)",
+        """
+        CREATE TABLE digests (
+            digest_date  TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            markdown     TEXT NOT NULL,
+            html         TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        )
+        """,
+    ),
 )
 
 LATEST_SCHEMA_VERSION = len(MIGRATIONS)
@@ -218,6 +249,26 @@ def finish_run(
     )
 
 
+def _run_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    summary_json = item.pop("summary_json")
+    item["summary"] = json.loads(summary_json) if summary_json else None
+    return item
+
+
+def latest_run(
+    conn: sqlite3.Connection, run_type: str, *, snapshot_date: str | None = None, status: str = "success"
+) -> dict[str, Any] | None:
+    """Most recent run of ``run_type`` with ``status`` (optionally for one ``snapshot_date``)."""
+    sql = "SELECT * FROM sync_runs WHERE run_type = ? AND status = ?"
+    params: list[Any] = [run_type, status]
+    if snapshot_date is not None:
+        sql += " AND snapshot_date = ?"
+        params.append(snapshot_date)
+    row = conn.execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone()
+    return _run_row(row) if row else None
+
+
 def recent_runs(conn: sqlite3.Connection, run_type: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
     sql = "SELECT * FROM sync_runs"
     params: list[Any] = []
@@ -226,12 +277,7 @@ def recent_runs(conn: sqlite3.Connection, run_type: str | None = None, limit: in
         params.append(run_type)
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(limit)
-    rows = []
-    for row in conn.execute(sql, params):
-        item = dict(row)
-        item["summary"] = json.loads(item.pop("summary_json")) if row["summary_json"] else None
-        rows.append(item)
-    return rows
+    return [_run_row(row) for row in conn.execute(sql, params)]
 
 
 # --------------------------------------------------------------------------- ADO snapshots
@@ -341,3 +387,114 @@ def list_work_items(conn: sqlite3.Connection, snapshot_date: str) -> list[dict[s
         (snapshot_date,),
     )
     return [dict(r) for r in rows]
+
+
+
+def work_item_history(conn: sqlite3.Connection, snapshot_date: str) -> dict[int, list[dict[str, Any]]]:
+    """Progress-relevant snapshot rows (oldest first, up to ``snapshot_date``) of that day's items."""
+    rows = conn.execute(
+        "SELECT work_item_id, snapshot_date, state, remaining_work, changed_date, assigned_to_email "
+        "FROM work_item_snapshots WHERE snapshot_date <= ? AND work_item_id IN "
+        "(SELECT work_item_id FROM work_item_snapshots WHERE snapshot_date = ?) "
+        "ORDER BY work_item_id, snapshot_date",
+        (snapshot_date, snapshot_date),
+    )
+    history: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        history.setdefault(r["work_item_id"], []).append(dict(r))
+    return history
+
+
+# --------------------------------------------------------------------------- drift alerts & digests
+
+
+def _alert_key(alert: Mapping[str, Any]) -> tuple[str, str, int]:
+    return (alert["alert_type"], alert.get("member_email") or "", int(alert.get("work_item_id") or 0))
+
+
+def upsert_drift_alerts(
+    conn: sqlite3.Connection,
+    snapshot_date: str,
+    alerts: Sequence[Mapping[str, Any]],
+    *,
+    alert_types: Sequence[str],
+    now: str,
+) -> None:
+    """Make ``alert_types`` alerts for ``snapshot_date`` exactly ``alerts``.
+
+    Alerts that are still present keep their row id (re-evaluation is idempotent and later
+    notification audits can reference ids); alerts that no longer apply are deleted. Alert types
+    owned by other pipelines (e.g. Phase 3 standup reconciliation) are left untouched.
+    Must be called inside ``transaction(conn)``.
+    """
+    if not conn.in_transaction:
+        raise RuntimeError("upsert_drift_alerts() must run inside db.transaction()")
+    wanted = {_alert_key(a): a for a in alerts}
+    if len(wanted) != len(alerts):
+        raise ValueError("duplicate drift alerts for the same (type, member, work item)")
+    marks = ", ".join("?" for _ in alert_types)
+    existing = conn.execute(
+        f"SELECT id, alert_type, member_email, work_item_id FROM drift_alerts "  # noqa: S608
+        f"WHERE snapshot_date = ? AND alert_type IN ({marks})",
+        (snapshot_date, *alert_types),
+    ).fetchall()
+    stale = [r["id"] for r in existing if (r["alert_type"], r["member_email"], r["work_item_id"]) not in wanted]
+    conn.executemany("DELETE FROM drift_alerts WHERE id = ?", [(i,) for i in stale])
+    conn.executemany(
+        "INSERT INTO drift_alerts (snapshot_date, alert_type, severity, member_email, work_item_id, summary, "
+        "details_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (snapshot_date, alert_type, member_email, work_item_id) DO UPDATE SET "
+        "severity = excluded.severity, summary = excluded.summary, details_json = excluded.details_json, "
+        "updated_at = excluded.updated_at",
+        [
+            (snapshot_date, key[0], a["severity"], key[1], key[2], a["summary"],
+             json.dumps(a.get("details") or {}, sort_keys=True), now, now)
+            for key, a in wanted.items()
+        ],
+    )
+
+
+def list_drift_alerts(conn: sqlite3.Connection, snapshot_date: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM drift_alerts WHERE snapshot_date = ? ORDER BY "
+        "CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, alert_type, member_email, work_item_id",
+        (snapshot_date,),
+    )
+    result = []
+    for r in rows:
+        item = dict(r)
+        item["details"] = json.loads(item.pop("details_json"))
+        item["member_email"] = item["member_email"] or None
+        item["work_item_id"] = item["work_item_id"] or None
+        result.append(item)
+    return result
+
+
+def save_digest(
+    conn: sqlite3.Connection,
+    digest_date: str,
+    *,
+    payload: Mapping[str, Any],
+    markdown: str,
+    html: str,
+    created_at: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO digests (digest_date, payload_json, markdown, html, created_at) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT (digest_date) DO UPDATE SET payload_json = excluded.payload_json, "
+        "markdown = excluded.markdown, html = excluded.html, created_at = excluded.created_at",
+        (digest_date, json.dumps(payload, sort_keys=True), markdown, html, created_at),
+    )
+
+
+def get_digest(conn: sqlite3.Connection, digest_date: str | None = None) -> dict[str, Any] | None:
+    """The digest for ``digest_date``, or the most recent one when omitted."""
+    if digest_date is None:
+        row = conn.execute("SELECT * FROM digests ORDER BY digest_date DESC LIMIT 1").fetchone()
+    else:
+        row = conn.execute("SELECT * FROM digests WHERE digest_date = ?", (digest_date,)).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    item["payload"] = json.loads(item.pop("payload_json"))
+    return item

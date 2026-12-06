@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Phase 2 ☐ · Phase 3 ☐ · Phase 4 ☐
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☐ · Phase 4 ☐
 
 ---
 
@@ -200,28 +200,149 @@ re-signs TLS traffic.
 
 ---
 
+## Dashboard UX (requested before Phase 2)
+
+The Phase 1 dashboard was a set of plain lists. It is now a server-rendered view with no build step and no chart
+library: Jinja2 plus about 200 lines of vanilla JS that progressively enhances it, so every number is still in the
+HTML without JS. Colour follows the dataviz method. Workflow stages use an ordinal blue ramp, validated with
+`validate_palette.js --ordinal` in light and dark. Status colours (critical / warning / serious) always come with an
+icon and a label. Light and dark both follow `prefers-color-scheme`.
+
+- [x] **KPI tiles**: active items (+new / −closed since the previous snapshot), members by role, drift alerts by
+  type, overdue (plus how many are due soon), missing target dates (with the configured fields) and unassigned.
+- [x] **Tabs** (`#overview`, `#items`, `#team`, `#drift`): ARIA tablist with arrow-key navigation. Each tab is a
+  deep link in the URL hash.
+- [x] **Overview**
+  - *Team workload*: one thin segmented bar per member on a shared scale, split into Not started / In progress /
+    Closing, with a legend, per-segment tooltips (hover and focus) and an alert flag. Names link to the filtered
+    work-item list. Unassigned work gets its own row.
+  - *Delivery horizon*: bars for overdue, due within the warning window, due in the next 10 working days, due later,
+    and no target date. Each bar links to the filtered list.
+  - *Needs attention*: the top alerts by severity.
+  - *Changes since the previous snapshot*: a summary of the day's changes.
+- [x] **Work items**
+  - One filter row: search, state, type, assignee (including Unassigned), target-date bucket and alert state, with
+    a Reset button and a "Showing X of Y" count. The filters are mirrored in the URL hash
+    (`#items?assignee=…&horizon=missing`).
+  - Every column header sorts (`aria-sort`); blank values sort last in both directions.
+  - New columns: *Idle (wd)*, the working days since the last ADO change, and *Alerts*, shown as badges with
+    tooltips.
+- [x] **Team**: the roster table, which is also the table behind the workload chart. It is sortable and
+  filterable, and shows the per-stage counts, items new since the previous snapshot, max idle days and alerts.
+- [x] **Drift & changes**: a filterable, sortable alert table, the evaluation context (previous snapshot and WIP
+  baseline), the rule thresholds, and every day-over-day change.
+- [x] **API parity**: `GET /api/work-items/latest` accepts `state`, `type`, `assignee` (email or `unassigned`),
+  `horizon`, `alert` (`any|none|stall|deadline_risk`), `q`, `sort` (`id|title|type|state|assignee|remaining|target|
+  idle|alerts`) and `order`. Each item includes an `insight` object (horizon, working days to target, idle days,
+  alerts).
+- [ ] **Planned views**:
+  - Phase 3 adds a *Standups* tab: per-member reconciliation (matched items, unplanned work, blockers,
+    off-board ratio), `focus_deviation` and `silent_slippage` badges in the existing alert columns, and an LLM
+    provider/status line per run.
+  - Phase 4 adds a *Notifications* tab: the audit table (mode, status, recipient, CC, cooldown) and the
+    dry-run / draft / send buttons beside Sync ADO.
+
 ## Phase 2: Daily Progress Delta & Deterministic Drift Engine
 
-**Files:** `app/services/delta_engine.py` plus routes `POST /api/drift/evaluate`, `GET /api/digest/latest?format=json|md|html`, `app/templates/digest.html` and the CLI command `evaluate-drift`.
+**Files:** `app/services/delta_engine.py`, `app/services/dashboard.py` (view model plus the filters and sorting
+shared with the API), `app/templates/digest.html`, the routes `POST /api/drift/evaluate[?snapshot_date=]`,
+`GET /api/drift/alerts/latest` and `GET /api/digest/latest?format=json|md|html`, and the CLI command
+`evaluate-drift [--date YYYY-MM-DD] [--markdown]`. The dashboard's **Sync ADO** button runs the sync and then
+evaluates drift. **Evaluate drift** re-runs the evaluation only.
 
-- [ ] **Deltas**, computed between Day N and the previous snapshot (N-1): state transitions, `remaining_work` deltas, items newly assigned or unassigned per member, and items that were closed or that left the area.
-- [ ] **Working-day calendar**, Mon–Fri minus `thresholds.holidays`: `working_days_between(a, b)`.
-- [ ] **Stall**: the item's state is in `committed_states`, and the tuple (`state`, `remaining_work`, `changed_date`) has not changed for at least `stall_days_limit` working days. The anchor is the most recent snapshot where the tuple changed. On the Day-1 baseline the anchor is `System.ChangedDate`, so long-dormant items show up immediately.
-- [ ] **WIP inflation / scope creep**: a member's active count grew by at least `max_new_unplanned_items` compared with the snapshot `wip_lookback_working_days` back, and at least one item they already held is stalled or has made zero progress.
-- [ ] **Deadline risk**: `target_date` is within `deadline_warning_days` working days (overdue counts and makes the severity `high`), and the state is not in `closing_states` or `closed_states`.
-- [ ] **Digest**: a JSON payload (counts, alerts grouped by member, missing target dates, and per-member deltas), rendered to Markdown and HTML.
+- [x] **Deltas** between Day N and the previous stored snapshot:
+  - state transitions, `remaining_work` changes, new items, items that closed or left the area, and
+    reassignments;
+  - per member: items newly assigned and no longer assigned, state changes, and remaining work burned and added.
+- [x] **Working-day calendar**, Mon–Fri minus `thresholds.holidays`:
+  - `working_days_between(a, b)` counts the working days in `(a, b]` in O(1) per week, plus holidays;
+  - `shift(day, ±n)` moves by working days.
+- [x] **Stall**: the item's state is in `committed_states` (case-insensitive), and the working days idle are at
+  least `stall_days_limit`. Severity is `high` at twice the limit.
+  - *Idle* is measured from the last ADO activity. That is `System.ChangedDate` in the lead's time zone, which ADO
+    bumps on every state, effort or other edit. So the Day-1 baseline flags long-dormant items at once, and a gap
+    in syncs does not hide the real change date.
+  - Snapshot history is the fallback when `ChangedDate` is missing: the date the (state, remaining work) tuple was
+    last seen to change, else the date the item was first seen.
+  - The digest also reports how many consecutive snapshots showed the same state and effort.
+- [x] **WIP inflation / scope creep**: the baseline is the latest snapshot on or before today minus
+  `wip_lookback_working_days`. While history is shorter than that, the earliest snapshot is used. An alert fires
+  when both of these hold:
+  - the member's active count grew by at least `max_new_unplanned_items`;
+  - at least one item they held at the baseline is stalled, or shows zero progress (identical state, remaining work
+    and ChangedDate).
+
+  Severity is `high` at twice the threshold.
+- [x] **Deadline risk**: the target date is within `deadline_warning_days` working days (due today counts), and
+  the state is not in `closing_states` or `closed_states`. Overdue items are `high`.
+- [x] Alerts are never raised for excluded identities. Unassigned items can raise stall and deadline alerts
+  (`member_email` NULL in the API, shown as "Unassigned"); the Phase 4 notifier will skip them.
+- [x] **Digest**: a JSON payload with counts, alerts, members (with alerts and deltas), unassigned alerts, missing
+  target dates and deltas. It is rendered to Markdown (ADO text escaped) and to standalone HTML (autoescaped, light
+  and dark), and stored per snapshot date.
+- [x] **Idempotent re-evaluation**:
+  - Alerts are upserted on (snapshot_date, type, member, item), so they keep their row ids, which the Phase 4 audit
+    can reference.
+  - Alerts that no longer apply are deleted.
+  - Alert types owned by other pipelines (Phase 3) are never touched.
+  - Reads and writes run in one `BEGIN IMMEDIATE` transaction, and the run is recorded in `sync_runs` as
+    `drift_eval`.
+  - The dashboard warns when a snapshot was re-synced after its last evaluation.
 
 **Migration 3**
 ```sql
 drift_alerts(id PK, snapshot_date, alert_type CHECK(alert_type IN ('stall','wip_inflation','deadline_risk',
-             'focus_deviation','silent_slippage')), member_email, work_item_id NULL, severity, details_json,
-             created_at, UNIQUE(snapshot_date, alert_type, member_email, work_item_id))
+             'focus_deviation','silent_slippage')), severity CHECK(severity IN ('low','medium','high')),
+             member_email NOT NULL DEFAULT '',   -- '' = unassigned item
+             work_item_id NOT NULL DEFAULT 0,    -- 0 = member-level alert (WIP inflation)
+             summary, details_json, created_at, updated_at,
+             UNIQUE(snapshot_date, alert_type, member_email, work_item_id))  -- sentinels: SQLite NULLs never collide
+-- index: drift_alerts(member_email, snapshot_date)
 digests(digest_date PK, payload_json, markdown, html, created_at)
 ```
 
-**Tests: `tests/test_phase2_drift.py`**: the working-day math across weekends and holidays, stall thresholds at the boundary (limit-1, limit), the ChangedDate baseline, WIP inflation with and without stalled existing work, deadline risk (overdue, inside the window, in a closing state), alert dedup on re-evaluation, and the digest endpoint in all 3 formats.
+**Tests: `tests/test_phase2_drift.py`** (35 tests)
+- Working-day math: weekends, holidays (including holidays that fall on a weekend), a randomised cross-check
+  against a naive count, and the horizon buckets.
+- Stall: limit-1 / limit / 2×limit, committed states only, excluded and unassigned identities, holidays, the Day-1
+  ChangedDate baseline, the lead time zone, sync gaps and the snapshot-history fallback.
+- WIP inflation: with stalled existing work, with progressing work, below the threshold, high severity, baseline
+  selection and the short-history fallback.
+- Deadline risk: overdue, inside the window, due today, outside the window, closing state, missing date, excluded
+  identity, and windows that span a weekend.
+- Deltas, idempotent re-evaluation (stable ids, stale alerts removed, Phase 3 types untouched), duplicate-key
+  rejection, a failed evaluation recorded with a rollback, and Markdown escaping.
+- The digest API in json/md/html, including XSS escaping in the digest and the dashboard; API errors (409, 422);
+  dashboard views, filters and the stale banner; work-item API filters and sorting.
+- A two-day pipeline driven by real `run_ado_sync` snapshots, the CLI, and the v2 → v3 migration.
 
-**Verification:** `pytest -q && docker compose build`
+**Verification**
+```bash
+pytest -q && docker compose build
+```
+
+**Verification log (2026-12-06)**
+- [x] `pytest -q` gives 110 passed (31 for Phase 0, 32 for Phase 1, 12 for TLS, 35 for Phase 2) on Python 3.13 and
+  3.12.3. `ruff` (E,F,W,I,B,UP,SIM) is clean.
+- [x] The image builds (runtime and test targets). `docker run --rm --network none dga-test` gives 107 passed and
+  3 skipped (the repo deploy files are excluded from the image by design).
+- [x] End-to-end with `docker compose up` (container `healthy`, schema v3) against the mock ADO server:
+  - `POST /api/drift/evaluate` returns 409 before any sync.
+  - The sync gives 4 members and 7 items; the evaluation succeeds; re-evaluating keeps the alert ids.
+  - The digest serves `application/json`, `text/markdown` and `text/html`.
+  - `GET /api/work-items/latest?horizon=missing` returns 3 of 7 items.
+  - The dashboard renders 3 MISSING tags and the sortable tables.
+  - `python -m app.cli evaluate-drift --markdown` works in the container, and its stdout is pure JSON or Markdown
+    (logs go to stderr).
+  - The mock saw only GETs plus the WIQL and batch POSTs.
+- [x] Rendered in Chromium (Playwright) with a 3-snapshot demo dataset (36 items, 26 alerts) in light and dark,
+  with no console errors. Checked:
+  - deep links from the chart and the horizon bars;
+  - combined filters with hash sync, the empty state and reset;
+  - sorting with blanks last;
+  - arrow-key tab switching;
+  - tooltips on hover and focus.
+- [ ] Evaluate against a real ADO org over several days. This is manual: run one sync per working day.
 
 ---
 
@@ -233,7 +354,9 @@ current Circleback API docs. The field mapping is isolated in
 
 **Files:** `app/clients/circleback_client.py`, `app/clients/llm_client.py`,
 `app/services/reconciler.py`, routes `POST /api/ingest/circleback` and
-`POST /api/webhooks/circleback`, and the CLI command `ingest-circleback`.
+`POST /api/webhooks/circleback`, the CLI command `ingest-circleback`, and the dashboard *Standups* tab (see
+Dashboard UX). The new alert types are written with `db.upsert_drift_alerts(..., alert_types=('focus_deviation',
+'silent_slippage'))`, so Phase 2 re-evaluations leave them untouched.
 
 - [ ] **Polling** (`api_poll`): `GET https://circleback.ai/api/meetings` with `Authorization: Bearer`. It follows the RFC 8288 `Link: <…>; rel="next"` header and honours `X-RateLimit-Remaining`/`Reset` and `Retry-After` by sleeping or stopping. It filters on `meeting_name_filter` and dedupes on meeting `id`.
 - [ ] **Webhook**: `X-Signature` must equal `hex(HMAC-SHA256(CIRCLEBACK_WEBHOOK_SECRET, raw_body))`, compared with `hmac.compare_digest`. A missing or bad signature gets a 401. The endpoint is disabled (404) unless `mode: webhook`.
@@ -267,8 +390,9 @@ standup_reconciliations(id PK, meeting_id, member_email, snapshot_date, matched_
 ## Phase 4: Transparent Outlook Notifier & Scheduler
 
 **Files:** `app/clients/graph_client.py`, `app/services/notifier.py`, the
-APScheduler wiring in `app/main.py`, the dashboard buttons, and the CLI commands
-`notify` and `run-daily`.
+APScheduler wiring in `app/main.py`, the dashboard buttons and *Notifications* tab, and the CLI commands
+`notify` and `run-daily`. The notifier reads the persisted `drift_alerts` rows (stable ids) and skips
+unassigned alerts.
 
 - [ ] **Graph auth**: a client-credentials token from `login.microsoftonline.com/{tenant}/oauth2/v2.0/token` (scope `https://graph.microsoft.com/.default`), or a delegated `GRAPH_ACCESS_TOKEN`. The mailbox path is `/me` for a delegated token and `/users/{sender_mailbox}` for app-only auth.
 - [ ] `create_draft()` calls `POST …/messages`. `send_mail()` calls `POST …/sendMail` and requires a `SendPermit`, which only the notifier's dual-lock check can construct. The client also re-checks the locks itself.

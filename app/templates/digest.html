@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Daily Lead Calibration Digest · {{ d.digest_date }}</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --grid: #e7e7e7;
+    --border: rgba(11, 11, 11, .10); --link: #1b64be;
+    --status-warning: #fbb315; --status-serious: #f18a59; --status-critical: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030;
+      --border: rgba(255, 255, 255, .10); --link: #6aabf1;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 24px 20px 40px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 28px 0 10px; }
+  h3 { font-size: 14px; margin: 18px 0 6px; }
+  .meta { color: var(--ink-2); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-top: 18px; }
+  .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .tile .label { color: var(--ink-2); font-size: 12.5px; }
+  .tile .value { font-size: 24px; font-weight: 650; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px 16px 12px; }
+  ul.alerts { list-style: none; margin: 0; padding: 0; }
+  ul.alerts li { padding: 6px 0; border-bottom: 1px solid var(--grid); display: flex; gap: 8px; align-items: baseline; }
+  ul.alerts li:last-child { border-bottom: none; }
+  .sev { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-size: 12.5px; white-space: nowrap;
+         min-width: 70px; }
+  .sev svg { width: 14px; height: 14px; flex: none; position: relative; top: 2px; }
+  .sev-high svg { color: var(--status-critical); }
+  .sev-medium svg, .sev-low svg { color: var(--status-warning); }
+  .type { color: var(--ink-2); white-space: nowrap; }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  table { border-collapse: collapse; width: 100%; background: var(--surface); border: 1px solid var(--border);
+          border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--grid); }
+  th { color: var(--ink-2); font-size: 12px; font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  ul.plain { margin: 0; padding-left: 18px; }
+  footer { color: var(--ink-2); font-size: 12px; margin-top: 28px; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-high" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7.5" fill="currentColor"/>
+    <path d="M8 4v5M8 11.6v.4" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-medium" viewBox="0 0 16 16"><path d="M8 1 15.5 14.5H.5Z" fill="currentColor" stroke="currentColor"
+    stroke-linejoin="round"/><path d="M8 6v4M8 12.2v.3" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/></symbol>
+</svg>
+{% macro alert_line(a) %}
+  <li>
+    <span class="sev sev-{{ a.severity }}"><svg aria-hidden="true"><use href="#i-{{ 'high' if a.severity == 'high' else 'medium' }}"/></svg>{{ severity_labels[a.severity] }}</span>
+    <span class="type">{{ a.type_label }}</span>
+    <span>{% if a.work_item_id %}<a href="{{ workitem_url }}{{ a.work_item_id }}">#{{ a.work_item_id }}</a> {{ a.work_item_title }}: {% endif %}{{ a.summary }}</span>
+  </li>
+{% endmacro %}
+<main>
+  <h1>Daily Lead Calibration Digest · {{ d.digest_date }}</h1>
+  <div class="meta">
+    {{ d.scope.organization }} / {{ d.scope.project }} · Area <code>{{ d.scope.area_path }}</code> ·
+    snapshot {{ d.snapshot_date }}{% if d.previous_snapshot_date %} (previous {{ d.previous_snapshot_date }}){% else %} (first snapshot){% endif %} ·
+    generated {{ d.generated_at }}
+  </div>
+
+  <div class="tiles">
+    <div class="tile"><div class="label">Drift alerts</div><div class="value">{{ d.counts.alerts }}</div></div>
+    <div class="tile"><div class="label">Active work items</div><div class="value">{{ d.counts.work_items }}</div></div>
+    <div class="tile"><div class="label">Members</div><div class="value">{{ d.counts.members }}</div></div>
+    <div class="tile"><div class="label">Overdue</div><div class="value">{{ d.counts.overdue }}</div></div>
+    <div class="tile"><div class="label">Missing target dates</div><div class="value">{{ d.counts.missing_target_dates }}</div></div>
+    <div class="tile"><div class="label">Unassigned</div><div class="value">{{ d.counts.unassigned_items }}</div></div>
+  </div>
+
+  <h2>Needs attention</h2>
+  {% set flagged = d.members | selectattr('alerts') | list %}
+  {% if not flagged and not d.unassigned_alerts %}
+    <p class="meta">No drift alerts for this snapshot.</p>
+  {% endif %}
+  {% for m in flagged %}
+    <h3>{{ m.display_name }} <span class="meta">({{ m.role }}) · {{ m.active_items }} active item{{ '' if m.active_items == 1 else 's' }}</span></h3>
+    <div class="card"><ul class="alerts">{% for a in m.alerts %}{{ alert_line(a) }}{% endfor %}</ul></div>
+  {% endfor %}
+  {% if d.unassigned_alerts %}
+    <h3>Unassigned items</h3>
+    <div class="card"><ul class="alerts">{% for a in d.unassigned_alerts %}{{ alert_line(a) }}{% endfor %}</ul></div>
+  {% endif %}
+
+  {% set dl = d.deltas %}
+  {% if dl.previous_snapshot_date %}
+    <h2>Changes since {{ dl.previous_snapshot_date }}</h2>
+    {% if not (dl.state_transitions or dl.remaining_work_changes or dl.new_items or dl.removed_items or dl.reassignments) %}
+      <p class="meta">No changes.</p>
+    {% else %}
+    <ul class="plain">
+      {% for t in dl.state_transitions %}<li>State: <a href="{{ workitem_url }}{{ t.id }}">#{{ t.id }}</a> {{ t.title }}: {{ t.from_state }} → {{ t.to_state }}</li>{% endfor %}
+      {% for r in dl.remaining_work_changes %}<li>Remaining work: <a href="{{ workitem_url }}{{ r.id }}">#{{ r.id }}</a> {{ r.title }}: {{ '%g'|format(r.from_remaining) if r.from_remaining is not none else '?' }}h → {{ '%g'|format(r.to_remaining) if r.to_remaining is not none else '?' }}h</li>{% endfor %}
+      {% for n in dl.new_items %}<li>New: <a href="{{ workitem_url }}{{ n.id }}">#{{ n.id }}</a> {{ n.title }} ({{ n.assignee_name or 'unassigned' }})</li>{% endfor %}
+      {% for r in dl.removed_items %}<li>Closed or left the area: #{{ r.id }} {{ r.title }}</li>{% endfor %}
+      {% for r in dl.reassignments %}<li>Reassigned: <a href="{{ workitem_url }}{{ r.id }}">#{{ r.id }}</a> {{ r.title }}: {{ r.from_name or 'unassigned' }} → {{ r.assignee_name or 'unassigned' }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+  {% endif %}
+
+  {% if d.missing_target_dates %}
+    <h2>Missing target dates</h2>
+    <ul class="plain">
+      {% for i in d.missing_target_dates %}<li><a href="{{ workitem_url }}{{ i.id }}">#{{ i.id }}</a> {{ i.title }} ({{ i.assignee_name or 'unassigned' }}, {{ i.state }})</li>{% endfor %}
+    </ul>
+  {% endif %}
+
+  <h2>Team at a glance</h2>
+  <table>
+    <thead><tr><th>Member</th><th>Role</th><th class="num">Active</th><th class="num">In progress</th>
+      <th class="num">Newly assigned</th><th class="num">Alerts</th></tr></thead>
+    <tbody>
+    {% for m in d.members | sort(attribute='display_name') %}
+      <tr><td>{{ m.display_name }}</td><td>{{ m.role }}</td><td class="num">{{ m.active_items }}</td>
+        <td class="num">{{ m.by_category[in_progress] }}</td><td class="num">{{ m.newly_assigned | length }}</td>
+        <td class="num">{{ m.alerts | length }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <footer>
+    Generated by the Delivery Governance Engine v{{ d.engine_version }} from Azure DevOps snapshots.
+    Deterministic rules only; no LLM was used. Thresholds: stall ≥ {{ d.thresholds.stall_days_limit }} working days,
+    WIP +{{ d.thresholds.max_new_unplanned_items }} over {{ d.thresholds.wip_lookback_working_days }} working days,
+    deadline window {{ d.thresholds.deadline_warning_days }} working days.
+  </footer>
+</main>
+</body>
+</html>

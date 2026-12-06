@@ -402,8 +402,12 @@ def test_api_sync_and_dashboard(fake_ado: FakeAdo, app_config, secrets, db_path)
     assert 'class="missing"' in page
     for text in ("Alex Alpha", "Dana Delta", "Checkout Squad", "Checkout Mobile", "mistral-nemo", "Local"):
         assert text in page
-    # Excluded identities never join the roster (their items still appear in the board audit).
-    assert "build.bot@example.com" not in page
+    # Excluded identities never join the roster or the workload chart (their items stay in the board audit).
+    team_panel = page.split('id="panel-team"')[1].split("</section>")[0]
+    workload = page.split('class="meters"')[1].split("</ul>")[0]
+    assert "Alex Alpha" in team_panel and "Alex Alpha" in workload
+    assert "build.bot@example.com" not in team_panel and "Build Bot" not in workload
+    assert "Build Bot" in page.split('id="items-table"')[1]
     assert f"{ADO_PROJECT_URL}/_workitems/edit/101" in page
     assert TEST_PAT not in page
 

@@ -17,6 +17,7 @@ docker compose --profile bundled-ollama up --build # also runs an Ollama contain
 docker build --target test -t dga-test . && docker run --rm dga-test   # pytest inside the image
 python -m app.cli init-db                          # create/migrate data/pulse_history.db
 python -m app.cli sync-ado                         # one-off ADO sync (Phase 1)
+python -m app.cli evaluate-drift [--date D] [--markdown]  # drift alerts + daily digest (Phase 2)
 python -m app.cli check-config                     # validate YAML (exit 1 on any guardrail violation)
 python -m app.cli check-tls                        # diagnose HTTPS trust (corporate proxy / antivirus)
 ```
@@ -81,6 +82,12 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
 - Daily snapshots are keyed by `snapshot_date` in `lead.timezone`. Re-running a
   sync on the same day replaces that day's rows atomically, so it is idempotent.
 - Run uvicorn with a single worker, because APScheduler runs in-process.
+- The dashboard is server-rendered Jinja2 plus vanilla JS: no build step and no chart library. Untrusted ADO text
+  reaches the page only through autoescaping, or through `textContent` in JS (never `innerHTML`). Status colours
+  (critical / warning / serious) always come with an icon and a label. A new categorical or ordinal palette is
+  validated in both light and dark before use.
+- Alerts for a snapshot are upserted per pipeline (`db.upsert_drift_alerts(..., alert_types=...)`). A pipeline
+  never deletes another pipeline's alert types.
 - The dashboard is published on `127.0.0.1` only by default, because it shows
   team data and has trigger buttons.
 - Work one phase at a time as `PLAN.md` describes. Tick a checkbox only after

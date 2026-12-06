@@ -1,7 +1,7 @@
 """Command-line entrypoint: ``python -m app.cli <command>``.
 
-Commands: ``init-db``, ``check-config``, ``check-tls``, ``sync-ado``. Exit codes: 0 ok,
-1 config error, 2 run failure.
+Commands: ``init-db``, ``check-config``, ``check-tls``, ``sync-ado``, ``evaluate-drift``.
+Exit codes: 0 ok, 1 config error, 2 run failure.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import date
 from urllib.parse import urlsplit
 
 from app import __version__, db
@@ -21,6 +22,7 @@ from app.clients.tls import (
     probe_tls,
 )
 from app.config import ConfigError, RuntimeSettings, Secrets, configure_logging, load_config
+from app.services.delta_engine import NoSnapshotError, evaluate_drift
 from app.services.sync_service import run_ado_sync
 
 
@@ -33,9 +35,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init-db", help="Create or migrate the SQLite database")
     sub.add_parser("check-config", help="Validate lead-config.yaml and print the effective mode")
     sub.add_parser("sync-ado", help="Run one ADO Area Path discovery + snapshot sync")
+    drift = sub.add_parser("evaluate-drift", help="Evaluate drift alerts and write the daily digest")
+    drift.add_argument("--date", type=_iso_date, help="Snapshot date (YYYY-MM-DD; default: the latest)")
+    drift.add_argument("--markdown", action="store_true", help="Print the digest as Markdown instead of the summary")
     tls = sub.add_parser("check-tls", help="Diagnose HTTPS trust (corporate proxy / antivirus inspection)")
     tls.add_argument("urls", nargs="*", help="URLs to probe (default: the configured ADO base URL)")
     return parser
+
+
+def _iso_date(value: str) -> str:
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not a YYYY-MM-DD date: {value!r}") from exc
 
 
 def check_tls(urls: list[str]) -> int:
@@ -111,6 +123,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ADO SYNC FAILED: {exc}", file=sys.stderr)
             return 2
         print(json.dumps(summary.to_dict(), indent=2))
+        return 0
+
+    if args.command == "evaluate-drift":
+        db.init_db(db_path)
+        try:
+            summary = evaluate_drift(cfg, db_path, snapshot_date=args.date)
+        except NoSnapshotError as exc:
+            print(f"DRIFT EVALUATION FAILED: {exc}", file=sys.stderr)
+            return 2
+        if args.markdown:
+            with db.session(db_path) as conn:
+                digest = db.get_digest(conn, summary.digest_date)
+            print(digest["markdown"] if digest else "")
+        else:
+            print(json.dumps(summary.to_dict(), indent=2))
         return 0
 
     return 1  # pragma: no cover (argparse enforces a valid command)
