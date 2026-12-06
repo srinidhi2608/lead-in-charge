@@ -1,0 +1,71 @@
+# CLAUDE.md: Delivery Governance Engine (`delivery-governance-agent`)
+
+A config-driven, dockerized engine that lets an engineering lead track a team's
+Azure DevOps (ADO) progress, reconcile Circleback standup notes through a
+pluggable LLM, detect stalls, scope creep and focus drift, and send transparent
+Outlook check-ins, but only inside an explicitly enabled leave window. Phase
+status and the verification commands for each phase are in `PLAN.md`.
+
+## Commands
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+pytest -q                                          # offline, all HTTP mocked with respx
+docker compose up --build                          # dashboard at http://127.0.0.1:8080
+docker compose --profile bundled-ollama up --build # also runs an Ollama container
+docker build --target test -t dga-test . && docker run --rm dga-test   # pytest inside the image
+python -m app.cli init-db                          # create/migrate data/pulse_history.db
+python -m app.cli sync-ado                         # one-off ADO sync (Phase 1)
+```
+
+Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml`.
+
+## Non-negotiable guardrails (tests enforce these; never weaken them)
+
+1. **Secrets live only in `.env` and the environment.** They never go in YAML,
+   images, templates, logs, test fixtures or commits. `config/lead-config.yaml`
+   is mounted read-only and the SQLite DB lives in `./data/pulse_history.db`.
+2. **There is no static roster.** Never write developer or tester names or emails
+   into code, YAML, templates or docs. The roster is the members of the ADO teams
+   whose team field values match `ado.area_path`, plus the assignees of active
+   work items under that path, minus `ado.exclude_emails`. Never call Sprint
+   Capacity APIs. The PAT needs only `Work Items (Read)` and
+   `Project and Team (Read)`, so the code never calls an ADO write endpoint.
+3. **The LLM provider is chosen only through `llm.*` in the YAML.** A provider
+   other than `ollama` is refused both when the config loads (`app/config.py`)
+   and when the client is built or called (`app/clients/llm_client.py`), unless
+   `llm.allow_external_api: true` is set. When `llm.redact_emails: true` is set,
+   emails are replaced with `MEMBER_n` tokens before an external call and mapped
+   back locally.
+4. **Email defaults to a dry run or an Outlook Draft.** `sendMail` can only be
+   called when all three of these hold: `lead_governance.leave_mode.enabled`,
+   `leave_mode.auto_send_outlook`, and today (in the lead's time zone) falls
+   within `[start_date, end_date]`. The subject prefix
+   `[Automated Delivery Check-in | Lead OOO]` is a code constant and cannot be
+   configured. The body says the message is automated, `acting_backup_email` is
+   always CC'd, and each member has a cooldown (default 48h). The engine never
+   writes as if it were the lead.
+5. **Deterministic logic comes first.** Snapshot diffs, working-day stall counts,
+   WIP inflation and deadline proximity are plain Python. The LLM is used only
+   for structured JSON extraction from Circleback notes. Its output is validated
+   with Pydantic, retried once, and on a second failure the pipeline records the
+   failure and carries on.
+
+## Engineering conventions
+
+- Target Python 3.12 (the image is `python:3.12-slim`, running as a non-root
+  user). Use type hints and Pydantic v2.
+- All outbound HTTP goes through `httpx` sync clients that accept an injected
+  `httpx.Client`, so `respx` can mock them. Tests never touch the real network
+  and never need real secrets.
+- SQLite: open one connection per unit of work and use WAL mode. Migrations are
+  ordered in `app/db.py` and tracked with `PRAGMA user_version`. Add new
+  migrations at the end and never edit one that has shipped.
+- Daily snapshots are keyed by `snapshot_date` in `lead.timezone`. Re-running a
+  sync on the same day replaces that day's rows atomically, so it is idempotent.
+- Run uvicorn with a single worker, because APScheduler runs in-process.
+- The dashboard is published on `127.0.0.1` only by default, because it shows
+  team data and has trigger buttons.
+- Work one phase at a time as `PLAN.md` describes. Tick a checkbox only after
+  that phase's verification commands pass.
