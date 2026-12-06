@@ -11,18 +11,23 @@ from __future__ import annotations
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import date, timedelta
 from typing import Any, Literal
 
 from app import db
 from app.config import AppConfig
 from app.services import delta_engine as de
+from app.services.standup_ingest import RUN_TYPE as INGEST_RUN_TYPE
 from app.services.sync_service import RUN_TYPE as SYNC_RUN_TYPE
 
 # Status colour role (icon + label, never colour alone) for each severity and horizon bucket.
 SEVERITY_STATUS = {de.SEVERITY_HIGH: "critical", de.SEVERITY_MEDIUM: "warning", de.SEVERITY_LOW: "warning"}
 HORIZON_STATUS = {de.HZ_OVERDUE: "critical", de.HZ_DUE_SOON: "warning", de.HZ_MISSING: "serious"}
 ALERT_FILTERS = (("any", "Any alert"), ("none", "No alerts"), (de.ALERT_STALL, "Stall"),
-                 (de.ALERT_DEADLINE, "Deadline risk"))
+                 (de.ALERT_DEADLINE, "Deadline risk"), ("silent_slippage", "Silent slippage"))
+# Standup reconciliation status → (status colour role, label); always rendered with an icon.
+RECON_STATUS = {"success": ("good", "Reconciled"), "failed": ("critical", "Failed")}
+STANDUP_WINDOW_DAYS = 14
 
 SortKey = Literal["id", "title", "type", "state", "assignee", "remaining", "target", "idle", "alerts"]
 SORT_KEYS = {
@@ -224,7 +229,7 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
                  f"{delta.previous_snapshot_date}") if delta.previous_snapshot_date else "First snapshot"},
         {"label": "Team members", "value": len(members),
          "sub": " · ".join(f"{n} {role}" for role, n in sorted(roles.items())) or "None discovered"},
-        {"label": "Drift alerts", "value": len(alerts) if evaluated else "–",
+        {"label": "Drift alerts", "value": len(alerts) if evaluated or alerts else "–",
          "status": ("critical" if high else "warning") if alerts else None,
          "sub": _alert_phrase(alerts) if alerts else ("None" if evaluated else "Not evaluated yet")},
         {"label": "Overdue", "value": horizon_counts.get(de.HZ_OVERDUE, 0),
@@ -279,4 +284,114 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
                                     key=lambda kv: kv[1].casefold()),
         },
         "thresholds": cfg.thresholds,
+    }
+
+
+# =========================================================================== standups (Phase 3)
+
+
+def _standup_rows(
+    conn: sqlite3.Connection, recs: Sequence[Mapping[str, Any]], cfg: AppConfig, snapshot_date: str | None
+) -> list[dict[str, Any]]:
+    names = {m["email"]: m["display_name"] for m in db.list_roster(conn, snapshot_date)} if snapshot_date else {}
+    titles: dict[str, dict[int, str]] = {}
+    rows = []
+    for r in sorted(recs, key=lambda r: (r["meeting_date"], r["meeting_started_at"] or "", r["id"]), reverse=True):
+        snap = r["snapshot_date"]
+        if snap not in titles:
+            titles[snap] = {i["work_item_id"]: i["title"] for i in db.list_work_items(conn, snap)}
+            for m in db.list_roster(conn, snap):
+                names.setdefault(m["email"], m["display_name"])
+        status, label = RECON_STATUS.get(r["status"], ("warning", r["status"]))
+        ratio = r["off_board_ratio"]
+        name = names.get(r["member_email"], r["member_email"])
+        matched = [{"id": m["id"], "title": titles[snap].get(m["id"], ""), "summary": m.get("summary", "")}
+                   for m in r["matched_items"]]
+        rows.append({
+            "id": r["id"],
+            "meeting_id": r["meeting_id"],
+            "meeting_name": r["meeting_name"],
+            "meeting_date": r["meeting_date"],
+            "meeting_url": r["meeting_url"],
+            "snapshot_date": snap,
+            "member_email": r["member_email"],
+            "member_key": r["member_email"].lower(),
+            "member_name": name,
+            "match_method": r["match_method"],
+            "status_key": r["status"],
+            "status": status,
+            "status_label": label,
+            "error": r["error"],
+            "attempts": r["attempts"],
+            "matched": matched,
+            "unplanned": r["unplanned_work"],
+            "blockers": r["blockers"],
+            "dropped": r["dropped_item_ids"],
+            "ratio": ratio,
+            "ratio_pct": round(ratio * 100) if ratio is not None else None,
+            "ratio_over": ratio is not None and ratio >= cfg.thresholds.focus_drift_ratio,
+            "llm": f"{r['llm_provider']} / {r['llm_model']}",
+            "llm_mode": r["llm_mode"],
+            "search": " ".join(
+                [name, r["member_email"], r["meeting_name"], *r["unplanned_work"], *r["blockers"],
+                 *(f"{m['id']} {m['title']} {m['summary']}" for m in matched)]
+            ).lower(),
+        })
+    return rows
+
+
+def standups_view(
+    conn: sqlite3.Connection, cfg: AppConfig, *, today: date, snapshot_date: str | None,
+    days: int = STANDUP_WINDOW_DAYS,
+) -> dict[str, Any]:
+    """Recent standup reconciliations for the Standups tab (newest first)."""
+    window = max(days, cfg.circleback.lookback_days)
+    since = (today - timedelta(days=window)).isoformat()
+    recs = db.list_reconciliations(conn, since_date=since)
+    rows = _standup_rows(conn, recs, cfg, snapshot_date)
+    meetings = db.list_meetings(conn, since_date=since)
+    runs = db.recent_runs(conn, run_type=INGEST_RUN_TYPE, limit=1)
+    latest: dict[str, dict[str, Any]] = {}
+    for row in rows:  # newest first: keep each member's latest successful standup
+        if row["status_key"] == "success":
+            latest.setdefault(row["member_email"], row)
+    ratios = [r["ratio"] for r in latest.values() if r["ratio"] is not None]
+    failed = sum(1 for r in rows if r["status_key"] == "failed")
+    blockers = sum(len(r["blockers"]) for r in latest.values())
+    kpis = [
+        {"label": "Standups", "value": len(meetings), "sub": f"Last {window} days"},
+        {"label": "Member updates", "value": len(rows) - failed, "sub": f"{len(latest)} members reconciled"},
+        {"label": "Failed extractions", "value": failed, "status": "critical" if failed else None,
+         "sub": "Retried on the next ingestion" if failed else "None"},
+        {"label": "Open blockers", "value": blockers, "status": "warning" if blockers else None,
+         "sub": "From each member's latest standup"},
+        {"label": "Avg off-board effort", "value": f"{round(sum(ratios) / len(ratios) * 100)}%" if ratios else "–",
+         "sub": f"Focus limit {round(cfg.thresholds.focus_drift_ratio * 100)}%"},
+    ]
+    return {
+        "enabled": cfg.circleback.enabled,
+        "mode": cfg.circleback.mode,
+        "name_filter": cfg.circleback.meeting_name_filter,
+        "window_days": window,
+        "meeting_count": len(meetings),
+        "rows": rows,
+        "kpis": kpis,
+        "last_run": runs[0] if runs else None,
+        "focus_pct": round(cfg.thresholds.focus_drift_ratio * 100),
+        "filters": {
+            "members": sorted({(r["member_key"], r["member_name"]) for r in rows}, key=lambda kv: kv[1].casefold()),
+            "statuses": [(k, label) for k, (_, label) in RECON_STATUS.items()],
+        },
+    }
+
+
+def standups_api(conn: sqlite3.Connection, cfg: AppConfig, *, today: date, days: int) -> dict[str, Any]:
+    view = standups_view(conn, cfg, today=today, snapshot_date=db.latest_snapshot_date(conn), days=days)
+    hidden = ("search", "member_key", "status", "status_label")
+    return {
+        "window_days": view["window_days"],
+        "meeting_count": view["meeting_count"],
+        "last_run": view["last_run"],
+        "count": len(view["rows"]),
+        "reconciliations": [{k: v for k, v in r.items() if k not in hidden} for r in view["rows"]],
     }

@@ -592,7 +592,7 @@ def test_migration_from_phase1_schema_keeps_snapshots(tmp_path: Path) -> None:
                 conn.execute(statement)
         conn.execute("PRAGMA user_version = 2")
     put_snapshot(path, MON, [wi(1)])
-    assert db.init_db(path) == db.LATEST_SCHEMA_VERSION == 3
+    assert db.init_db(path) == db.LATEST_SCHEMA_VERSION >= 3
     with db.session(path) as conn:
         assert db.list_work_items(conn, MON)[0]["work_item_id"] == 1
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}

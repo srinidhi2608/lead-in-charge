@@ -1,6 +1,7 @@
 """Command-line entrypoint: ``python -m app.cli <command>``.
 
-Commands: ``init-db``, ``check-config``, ``check-tls``, ``sync-ado``, ``evaluate-drift``.
+Commands: ``init-db``, ``check-config``, ``check-tls``, ``sync-ado``, ``evaluate-drift``,
+``ingest-circleback``.
 Exit codes: 0 ok, 1 config error, 2 run failure.
 """
 
@@ -10,10 +11,13 @@ import argparse
 import json
 import sys
 from datetime import date
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from app import __version__, db
 from app.clients.ado_client import AdoError
+from app.clients.circleback_client import CirclebackError
+from app.clients.llm_client import LLMError
 from app.clients.tls import (
     TLSConfigError,
     default_ssl_context,
@@ -21,8 +25,9 @@ from app.clients.tls import (
     find_extra_ca_files,
     probe_tls,
 )
-from app.config import ConfigError, RuntimeSettings, Secrets, configure_logging, load_config
+from app.config import AppConfig, ConfigError, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services.delta_engine import NoSnapshotError, evaluate_drift
+from app.services.standup_ingest import CirclebackDisabledError, IngestAlreadyRunning, run_circleback_ingest
 from app.services.sync_service import run_ado_sync
 
 
@@ -38,6 +43,16 @@ def build_parser() -> argparse.ArgumentParser:
     drift = sub.add_parser("evaluate-drift", help="Evaluate drift alerts and write the daily digest")
     drift.add_argument("--date", type=_iso_date, help="Snapshot date (YYYY-MM-DD; default: the latest)")
     drift.add_argument("--markdown", action="store_true", help="Print the digest as Markdown instead of the summary")
+    ingest = sub.add_parser(
+        "ingest-circleback",
+        help="Ingest Circleback standups and reconcile them with ADO through the configured LLM",
+    )
+    ingest.add_argument(
+        "--file", action="append", type=Path, metavar="PATH",
+        help="Import a meeting JSON file (webhook payload format; an array of meetings is accepted) instead of "
+             "polling. Repeatable.",
+    )
+    ingest.add_argument("--force", action="store_true", help="Re-run reconciliations that are already up to date")
     tls = sub.add_parser("check-tls", help="Diagnose HTTPS trust (corporate proxy / antivirus inspection)")
     tls.add_argument("urls", nargs="*", help="URLs to probe (default: the configured ADO base URL)")
     return parser
@@ -79,6 +94,30 @@ def check_tls(urls: list[str]) -> int:
     return 2 if failures else 0
 
 
+def _load_payloads(files: list[Path]) -> list[object]:
+    payloads: list[object] = []
+    for path in files:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        payloads.extend(data if isinstance(data, list) else [data])
+    return payloads
+
+
+def ingest_circleback(cfg: AppConfig, db_path: str, *, files: list[Path] | None, force: bool) -> int:
+    db.init_db(db_path)
+    try:
+        payloads = _load_payloads(files) if files else None
+    except (OSError, ValueError) as exc:
+        print(f"CIRCLEBACK INGEST FAILED: cannot read meeting file: {exc}", file=sys.stderr)
+        return 2
+    try:
+        summary = run_circleback_ingest(cfg, Secrets(), db_path, payloads=payloads, source="file", force=force)
+    except (CirclebackDisabledError, IngestAlreadyRunning, CirclebackError, LLMError) as exc:
+        print(f"CIRCLEBACK INGEST FAILED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary.to_dict(), indent=2))
+    return 0 if summary.status == "success" else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     runtime = RuntimeSettings()
@@ -110,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
               f"(sub-areas: {cfg.ado.include_sub_areas})")
         print(f"  LLM:        {cfg.llm.provider}/{cfg.llm.model} ({cfg.llm.mode}; "
               f"redact_emails={cfg.llm.redact_emails})")
+        print(f"  Circleback: enabled={cfg.circleback.enabled} mode={cfg.circleback.mode} "
+              f"filter='{cfg.circleback.meeting_name_filter}' lookback={cfg.circleback.lookback_days}d")
         print(f"  Leave mode: enabled={leave.enabled} auto_send={leave.auto_send_outlook} "
               f"window={leave.start_date}..{leave.end_date}")
         print(f"  Timezone:   {cfg.lead.timezone}")
@@ -139,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(json.dumps(summary.to_dict(), indent=2))
         return 0
+
+    if args.command == "ingest-circleback":
+        return ingest_circleback(cfg, db_path, files=args.file, force=args.force)
 
     return 1  # pragma: no cover (argparse enforces a valid command)
 

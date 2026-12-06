@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☐ · Phase 4 ☐
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☐
 
 ---
 
@@ -236,7 +236,7 @@ icon and a label. Light and dark both follow `prefers-color-scheme`.
   idle|alerts`) and `order`. Each item includes an `insight` object (horizon, working days to target, idle days,
   alerts).
 - [ ] **Planned views**:
-  - Phase 3 adds a *Standups* tab: per-member reconciliation (matched items, unplanned work, blockers,
+  - Phase 3 (done, see Phase 3) adds a *Standups* tab: per-member reconciliation (matched items, unplanned work, blockers,
     off-board ratio), `focus_deviation` and `silent_slippage` badges in the existing alert columns, and an LLM
     provider/status line per run.
   - Phase 4 adds a *Notifications* tab: the audit table (mode, status, recipient, CC, cooldown) and the
@@ -358,10 +358,10 @@ current Circleback API docs. The field mapping is isolated in
 Dashboard UX). The new alert types are written with `db.upsert_drift_alerts(..., alert_types=('focus_deviation',
 'silent_slippage'))`, so Phase 2 re-evaluations leave them untouched.
 
-- [ ] **Polling** (`api_poll`): `GET https://circleback.ai/api/meetings` with `Authorization: Bearer`. It follows the RFC 8288 `Link: <…>; rel="next"` header and honours `X-RateLimit-Remaining`/`Reset` and `Retry-After` by sleeping or stopping. It filters on `meeting_name_filter` and dedupes on meeting `id`.
-- [ ] **Webhook**: `X-Signature` must equal `hex(HMAC-SHA256(CIRCLEBACK_WEBHOOK_SECRET, raw_body))`, compared with `hmac.compare_digest`. A missing or bad signature gets a 401. The endpoint is disabled (404) unless `mode: webhook`.
-- [ ] **Speaker → roster matching** uses the stdlib only: exact email, then the email local part, then the normalised display name, then `difflib` ratio ≥ `fuzzy_match_threshold`.
-- [ ] **`llm_client.py`**: `BaseLLMClient.complete_json(system, user) -> dict` and `create_llm_client(cfg, secrets, http_client=None)`.
+- [x] **Polling** (`api_poll`): `GET https://circleback.ai/api/meetings` with `Authorization: Bearer`. It follows the RFC 8288 `Link: <…>; rel="next"` header and honours `X-RateLimit-Remaining`/`Reset` and `Retry-After` by sleeping or stopping. It filters on `meeting_name_filter` and dedupes on meeting `id`.
+- [x] **Webhook**: `X-Signature` must equal `hex(HMAC-SHA256(CIRCLEBACK_WEBHOOK_SECRET, raw_body))`, compared with `hmac.compare_digest`. A missing or bad signature gets a 401. The endpoint is disabled (404) unless `mode: webhook`.
+- [x] **Speaker → roster matching** uses the stdlib only: exact email, then the email local part, then the normalised display name, then `difflib` ratio ≥ `fuzzy_match_threshold`.
+- [x] **`llm_client.py`**: `BaseLLMClient.complete_json(system, user) -> dict` and `create_llm_client(cfg, secrets, http_client=None)`.
   - `ollama`: `POST {OLLAMA_BASE_URL}/api/chat` with `format: "json"` and `stream: false`.
   - `openai` / `openai_compatible`: `POST {base}/v1/chat/completions` with `response_format: {"type":"json_object"}`.
   - `azure_openai`: `POST {base}/openai/deployments/{deployment}/chat/completions?api-version=…` with an `api-key` header.
@@ -369,21 +369,105 @@ Dashboard UX). The new alert types are written with `db.upsert_drift_alerts(...,
   - `anthropic`: `POST /v1/messages`, with strict JSON extraction (strip code fences, then take the first balanced `{…}`).
   - `ExternalLLMNotAllowedError` is raised both in the factory and before each request.
   - `EmailRedactor` maps emails to `MEMBER_n` in both directions and applies only to external providers.
-- [ ] **Extraction contract**: the Pydantic `StandupExtraction` model is `{matched_items:[{id:int,summary:str}], unplanned_work:[str], blockers:[str], off_board_ratio: float 0..1}`. IDs that are not among the member's active items are dropped. On malformed output it retries once with a corrective prompt; after that it stores `status='failed'` and continues.
-- [ ] **Focus deviation**: `off_board_ratio >= focus_drift_ratio` while the member's committed items show zero board movement.
-- [ ] **Silent slippage**: the member reports progress on an item in at least `silent_slippage_standups` (2) consecutive standups while ADO shows no change in state or effort.
+- [x] **Extraction contract**: the Pydantic `StandupExtraction` model is `{matched_items:[{id:int,summary:str}], unplanned_work:[str], blockers:[str], off_board_ratio: float 0..1}`. IDs that are not among the member's active items are dropped. On malformed output it retries once with a corrective prompt; after that it stores `status='failed'` and continues.
+- [x] **Focus deviation**: `off_board_ratio >= focus_drift_ratio` while the member's committed items show zero board movement.
+- [x] **Silent slippage**: the member reports progress on an item in at least `silent_slippage_standups` (2) consecutive standups while ADO shows no change in state or effort.
 
-**Migration 4**
+**Circleback API check (Dec 2026).** circleback.ai could not be fetched from the build sandbox, so the facts below
+come from web search of Circleback's API reference, its webhook help article and third-party webhook guides. Every
+field name is isolated in `circleback_client.parse_meeting()`.
+
+| Fact | Status |
+|---|---|
+| REST base `https://circleback.ai/api`, `Authorization: Bearer cb_…` | Confirmed |
+| `GET /meetings` paginates with RFC 8288 `Link rel="next"` (opaque cursor); rate limits per account | Confirmed |
+| Meeting fields `id, name, createdAt, updatedAt, duration, url, tags, icalUid, attendees[{name,email}]` | Confirmed |
+| Webhook payload adds `notes` (Markdown), `actionItems[{id,title}]` and `transcript` | Confirmed |
+| Action-item `assignee` and transcript entry keys (`speaker`, `text`, `timestamp`) | Parsed when present; tolerant of variants |
+| `X-Signature` = bare lowercase hex HMAC-SHA256(signing secret, raw body); no prefix, no timestamp | Confirmed |
+| List response shape (bare array vs `{data: […]}`); the parser accepts `data`, `meetings`, `items`, `results` | Fallbacks |
+| Transcript path `GET /meetings/{id}/transcript` | **Unverified**: best-effort, errors other than 401/403 are ignored |
+
+**Implementation notes (beyond the plan above)**
+- `app/services/standup_ingest.py` orchestrates every source (`api_poll`, `webhook`, `file`). A module lock refuses
+  concurrent runs (409); each run is recorded in `sync_runs` as `circleback_ingest`.
+- **Dedupe and re-runs.** Meetings are upserted by id with a `content_sha256` over name, start, attendees, notes,
+  action items and transcript (`new` / `updated` / `unchanged`). Polling skips the detail fetch when the stored
+  `updatedAt` matches the list. A member's reconciliation re-runs only when it is missing, failed, or the meeting
+  content changed (or with `--force` / `?force=true`).
+- **The LLM is never called inside a SQLite write transaction.** Prompts are built from a read-only snapshot
+  (the ADO snapshot on or before the meeting's local date), the LLM runs, then each result is saved in its own
+  short transaction. If the LLM endpoint is unreachable, the rest of the run is marked `failed` with
+  `attempts=0` instead of hammering it, and the run status is `failed`.
+- **Prompt safety.** The system prompt tells the model that the meeting text is data, not instructions. Each
+  member's prompt contains only that member's active items (id, title, state, remaining work) plus the notes,
+  action items and up to 6,000 characters of transcript. External providers with `redact_emails` see `MEMBER_n`
+  tokens, which are mapped back locally.
+- **Ownership.** The reconciler owns `focus_deviation` and `silent_slippage` and upserts them for every snapshot
+  date it touches. The Phase 2 drift engine only *reads* them into the daily digest; `DriftSummary` counts its own
+  alerts and reports `standup_alerts_in_digest` separately.
+- **Focus deviation** uses the member's latest successful standup mapped to the snapshot. The snapshot must be at
+  most one working day older than the meeting, the member must have ≥1 committed item, and no committed item may
+  have ADO activity since the previous working day. Severity is high when the ratio is ≥ (1 + limit) / 2.
+- **Silent slippage** needs a streak of ≥ K consecutive successful standups that mention the item while
+  (state, remaining, completed) is identical from each standup's snapshot to the evaluated one, with the oldest
+  snapshot strictly earlier. A ChangedDate-only edit still counts as no progress. Severity is high at ≥ 2K.
+- **Webhook route** (`POST /api/webhooks/circleback`): 404 unless enabled in webhook mode, 503 without a secret,
+  413 over 5 MiB, 401 on a missing or bad signature, 422 on bad JSON. It stores synchronously and returns 202, then
+  reconciles in a background task. Replays are `unchanged` and do not call the LLM again.
+- **Webhook exposure.** The app stays on `127.0.0.1`. Publish only `/api/webhooks/circleback` through a reverse
+  proxy or tunnel (for example a Caddy/nginx `location` block or a Cloudflare Tunnel ingress rule restricted to
+  that path), never the dashboard or the trigger routes.
+- **Extra API and CLI**: `GET /api/standups/recent?days=1..90`; `ingest-circleback --file PATH` (repeatable, a
+  JSON array is OK) imports exported payloads offline.
+- **Dashboard** (*Standups* tab): KPIs, a filterable and sortable table (member, status, search, hash sync), an
+  off-board ratio bar with a "At or above the N% limit" warning (icon + label), matched items with dropped ids
+  noted, unplanned work, blockers and the provider/model per row. Notices for disabled ingestion and failed runs.
+  *Silent slippage* joins the work-item alert filter; both types appear in the Drift tab.
+
+**Migration 4 (as built)**
 ```sql
-circleback_meetings(meeting_id PK, name, started_at, source, attendees_json, notes, transcript_json, ingested_at)
-standup_reconciliations(id PK, meeting_id, member_email, snapshot_date, matched_items_json, unplanned_work_json,
-                        blockers_json, off_board_ratio, llm_provider, llm_model, status, error, created_at,
-                        UNIQUE(meeting_id, member_email))
+circleback_meetings(meeting_id PK, name, started_at, meeting_date, source CHECK IN ('api_poll','webhook','file'),
+                    url, remote_updated_at, attendees_json, notes, action_items_json, transcript_json,
+                    content_sha256, ingested_at, updated_at)                -- index: meeting_date
+standup_reconciliations(id PK, meeting_id FK → circleback_meetings ON DELETE CASCADE, member_email, meeting_date,
+                        snapshot_date, match_method, matched_items_json, unplanned_work_json, blockers_json,
+                        off_board_ratio, dropped_item_ids_json, llm_provider, llm_model,
+                        llm_mode CHECK IN ('local','external'), attempts, status CHECK IN ('success','failed'),
+                        error, meeting_sha256, created_at, updated_at,
+                        UNIQUE(meeting_id, member_email))                  -- indexes: member, snapshot_date
 ```
 
-**Tests: `tests/test_phase3_circleback_llm.py`**: Link pagination, rate-limit handling, dedup, valid, invalid and missing HMAC, fuzzy matching, (a) the Ollama path, (b) the openai, gemini, anthropic and azure adapters, (c) refusal with `allow_external_api: false` at both config and client level, (d) the outbound body containing `MEMBER_n` and no raw emails, with emails restored in the result, the malformed-JSON retry followed by graceful failure, and both cross-check alerts.
+**Tests: `tests/test_phase3_circleback_llm.py`** (50 tests): Link pagination, rate-limit handling, dedup, valid, invalid and missing HMAC, fuzzy matching, (a) the Ollama path, (b) the openai, gemini, anthropic and azure adapters, (c) refusal with `allow_external_api: false` at both config and client level, (d) the outbound body containing `MEMBER_n` and no raw emails, with emails restored in the result, the malformed-JSON retry followed by graceful failure, and both cross-check alerts. Also:
+- the Circleback client refusing to send the token to a foreign host (via a `Link` header);
+- re-queueing on content change, LLM outage acting as a circuit breaker, and meetings without a snapshot;
+- broken slippage streaks;
+- webhook replays;
+- the API error codes, and escaping in the Standups tab;
+- the CLI file import, the v3 → v4 migration with its FK cascade, and alert-type ownership across pipelines;
+- a parser check that the dashboard's tab panels are siblings.
 
 **Verification:** `pytest -q && docker compose build`
+
+**Verification log (2026-12-06)**
+- [x] `pytest -q` gives 160 passed (110 earlier + 50 for Phase 3) on Python 3.13 and 3.12.3. `ruff`
+  (E,F,W,I,B,UP,SIM) is clean.
+- [x] The image builds (runtime and test targets). `docker run --rm dga-test` gives 157 passed and 3 skipped.
+- [x] End-to-end with `docker compose up` (schema v4) against the mock ADO server and a mock Ollama `/api/chat`:
+  - The ADO sync gives a snapshot with 7 items.
+  - Webhook: unsigned → 401, wrong secret → 401, signed → 202 `accepted`/`new`. The background reconciliation
+    succeeded for 2 members (one matched by email, one by the "Last, First" display name). A guest was left
+    unmatched and a hallucinated item id was dropped. Replaying the same body gives `unchanged` with no LLM call.
+  - `python -m app.cli ingest-circleback --file …` in the container: 1 new, 1 ignored (name filter), 1 reconciled,
+    2 up to date.
+  - Ollama received 3 calls, all `/api/chat` with `format: json` and `stream: false`. The ADO mock saw only GETs
+    plus the read-only WIQL/batch POSTs.
+  - Drift evaluation and the digest still work; the dashboard escapes `<b>` from LLM output.
+- [x] Rendered in Chromium (Playwright) in light and dark. The Standups tab shows the KPIs, the status icons, the
+  ratio bars and the limit warning; the member filter narrows to 2 rows and updates `#standups?member=…`; no
+  console errors. This run caught a missing `</section>` that hid the tab, which is now covered by a test.
+- [ ] Evaluate against a real Circleback account (manual): a week of standups in `api_poll` mode, then a webhook
+  through a tunnel.
 
 ---
 

@@ -18,6 +18,7 @@ docker build --target test -t dga-test . && docker run --rm dga-test   # pytest 
 python -m app.cli init-db                          # create/migrate data/pulse_history.db
 python -m app.cli sync-ado                         # one-off ADO sync (Phase 1)
 python -m app.cli evaluate-drift [--date D] [--markdown]  # drift alerts + daily digest (Phase 2)
+python -m app.cli ingest-circleback [--file F.json]... [--force]  # standups → LLM reconciliation (Phase 3)
 python -m app.cli check-config                     # validate YAML (exit 1 on any guardrail violation)
 python -m app.cli check-tls                        # diagnose HTTPS trust (corporate proxy / antivirus)
 ```
@@ -86,8 +87,14 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
   reaches the page only through autoescaping, or through `textContent` in JS (never `innerHTML`). Status colours
   (critical / warning / serious) always come with an icon and a label. A new categorical or ordinal palette is
   validated in both light and dark before use.
+- Never call the LLM while a SQLite write transaction is open: read what the prompt needs, close, call the LLM,
+  then save each result in its own short transaction. Prompts treat meeting text as data, and only a
+  member's own active items go into that member's prompt.
+- The Circleback webhook (`/api/webhooks/circleback`) verifies `X-Signature` over the raw body before parsing,
+  stores synchronously and reconciles in a background task. Only that path may be exposed through a tunnel.
 - Alerts for a snapshot are upserted per pipeline (`db.upsert_drift_alerts(..., alert_types=...)`). A pipeline
-  never deletes another pipeline's alert types.
+  never deletes another pipeline's alert types. The reconciler owns `focus_deviation` and `silent_slippage`;
+  the drift engine only reads them into the digest.
 - The dashboard is published on `127.0.0.1` only by default, because it shows
   team data and has trigger buttons.
 - Work one phase at a time as `PLAN.md` describes. Tick a checkbox only after

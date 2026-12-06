@@ -1,4 +1,4 @@
-"""FastAPI application: health, ADO sync, drift evaluation, digest APIs and the dashboard.
+"""FastAPI application: health, ADO sync, drift evaluation, digest, Circleback ingestion and the dashboard.
 
 Startup is fail-closed: an invalid ``lead-config.yaml`` (e.g. an online LLM provider without
 ``llm.allow_external_api: true``) raises during lifespan and the server refuses to start.
@@ -7,6 +7,7 @@ Run with a single uvicorn worker (APScheduler runs in-process from Phase 4).
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,17 +16,33 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.templating import Jinja2Templates
 
 from app import __version__, db
 from app.clients.ado_client import AdoConfigurationError, AdoError
+from app.clients.circleback_client import (
+    MAX_WEBHOOK_BODY_BYTES,
+    SIGNATURE_HEADER,
+    CirclebackConfigurationError,
+    CirclebackError,
+    CirclebackPayloadError,
+    verify_signature,
+)
+from app.clients.llm_client import ExternalLLMNotAllowedError, LLMConfigurationError
 from app.clients.tls import default_ssl_context, extra_ca_location, find_extra_ca_files
 from app.config import AppConfig, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services import dashboard
 from app.services.delta_engine import RUN_TYPE as DRIFT_RUN_TYPE
 from app.services.delta_engine import NoSnapshotError, evaluate_drift, workitem_base_url
+from app.services.standup_ingest import (
+    CirclebackDisabledError,
+    IngestAlreadyRunning,
+    run_circleback_ingest,
+    store_payloads,
+)
 from app.services.sync_service import SyncAlreadyRunning, run_ado_sync
 
 logger = logging.getLogger(__name__)
@@ -70,6 +87,14 @@ def llm_status(cfg: AppConfig) -> dict[str, Any]:
         "allow_external_api": cfg.llm.allow_external_api,
         "redact_emails": cfg.llm.redact_emails,
     }
+
+
+def _reconcile_in_background(ctx: AppContext, meeting_id: str) -> None:
+    """Webhook follow-up: reconcile the stored meeting without holding the HTTP request open."""
+    try:
+        run_circleback_ingest(ctx.config, ctx.secrets, ctx.db_path, meeting_ids=[meeting_id], wait=True)
+    except Exception:  # noqa: BLE001 (recorded in sync_runs; the meeting stays pending for the next run)
+        logger.exception("Background reconciliation of Circleback meeting %s failed", meeting_id)
 
 
 def create_app(
@@ -210,6 +235,71 @@ def create_app(
             return HTMLResponse(digest["html"])
         return digest["payload"]
 
+    @app.post("/api/ingest/circleback")
+    def ingest_circleback(request: Request, force: bool = False) -> Any:
+        """Poll Circleback (``api_poll`` mode) or re-run pending reconciliations (``webhook`` mode)."""
+        ctx = _ctx(request)
+        try:
+            summary = run_circleback_ingest(ctx.config, ctx.secrets, ctx.db_path, force=force)
+        except (CirclebackDisabledError, IngestAlreadyRunning) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ExternalLLMNotAllowedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (CirclebackConfigurationError, LLMConfigurationError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except CirclebackError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if summary.status == "failed":
+            return JSONResponse({"detail": summary.error, "summary": summary.to_dict()}, status_code=502)
+        return summary.to_dict()
+
+    @app.post("/api/webhooks/circleback", status_code=202)
+    async def circleback_webhook(request: Request, background: BackgroundTasks) -> JSONResponse:
+        """Circleback automation webhook. Exists only with ``circleback.mode: webhook``."""
+        ctx = _ctx(request)
+        cb = ctx.config.circleback
+        if not (cb.enabled and cb.mode == "webhook"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        secret = ctx.secrets.circleback_webhook_secret
+        if secret is None:
+            raise HTTPException(
+                status_code=503, detail="CIRCLEBACK_WEBHOOK_SECRET is not set; refusing unsigned input."
+            )
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Payload too large")
+        body = await request.body()
+        if len(body) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Payload too large")
+        if not verify_signature(secret.get_secret_value(), body, request.headers.get(SIGNATURE_HEADER)):
+            raise HTTPException(status_code=401, detail="Missing or invalid X-Signature")
+        try:
+            payload = json.loads(body)
+            results = await run_in_threadpool(
+                store_payloads, ctx.config, ctx.db_path, [payload], source="webhook"
+            )
+        except (ValueError, CirclebackPayloadError) as exc:
+            raise HTTPException(status_code=422, detail=f"Unusable meeting payload: {exc}") from exc
+        result = results[0]
+        if result.status != "ignored":
+            background.add_task(_reconcile_in_background, ctx, result.meeting_id)
+        return JSONResponse(
+            {
+                "status": "ignored" if result.status == "ignored" else "accepted",
+                "meeting_id": result.meeting_id,
+                "stored": result.status,
+                "reason": result.reason,
+            },
+            status_code=202,
+        )
+
+    @app.get("/api/standups/recent")
+    def standups_recent(request: Request, days: int = Query(14, ge=1, le=90)) -> dict[str, Any]:
+        ctx = _ctx(request)
+        today = datetime.now(UTC).astimezone(ctx.config.tz).date()
+        with db.session(ctx.db_path) as conn:
+            return dashboard.standups_api(conn, ctx.config, today=today, days=days)
+
     @app.get("/", response_class=HTMLResponse)
     def dashboard_page(request: Request) -> HTMLResponse:
         ctx = _ctx(request)
@@ -220,7 +310,8 @@ def create_app(
             view = dashboard.build_view(conn, cfg, snapshot_date) if snapshot_date else None
             runs = db.recent_runs(conn, run_type="ado_sync", limit=1)
             has_digest = db.get_digest(conn) is not None
-        today = datetime.now(UTC).astimezone(cfg.tz).date()
+            today = datetime.now(UTC).astimezone(cfg.tz).date()
+            standups = dashboard.standups_view(conn, cfg, today=today, snapshot_date=snapshot_date)
         context = {
             "version": __version__,
             "cfg": cfg,
@@ -233,6 +324,7 @@ def create_app(
             "has_digest": has_digest,
             "last_run": runs[0] if runs else None,
             "workitem_url": workitem_base_url(cfg),
+            "standups": standups,
         }
         return TEMPLATES.TemplateResponse(request, "dashboard.html", context)
 

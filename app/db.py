@@ -123,6 +123,57 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
+    # 4: Phase 3, Circleback standup meetings and per-member LLM reconciliations.
+    #    content_sha256 changes when Circleback re-delivers edited notes, which re-queues the
+    #    meeting's reconciliations; an unchanged re-delivery is a no-op (dedupe on meeting id).
+    (
+        """
+        CREATE TABLE circleback_meetings (
+            meeting_id        TEXT PRIMARY KEY,
+            name              TEXT NOT NULL,
+            started_at        TEXT,
+            meeting_date      TEXT NOT NULL,
+            source            TEXT NOT NULL CHECK (source IN ('api_poll', 'webhook', 'file')),
+            url               TEXT,
+            remote_updated_at TEXT,
+            attendees_json    TEXT NOT NULL,
+            notes             TEXT NOT NULL,
+            action_items_json TEXT NOT NULL,
+            transcript_json   TEXT NOT NULL,
+            content_sha256    TEXT NOT NULL,
+            ingested_at       TEXT NOT NULL,
+            updated_at        TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX ix_cb_meetings_date ON circleback_meetings (meeting_date)",
+        """
+        CREATE TABLE standup_reconciliations (
+            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            meeting_id            TEXT NOT NULL REFERENCES circleback_meetings (meeting_id) ON DELETE CASCADE,
+            member_email          TEXT NOT NULL,
+            meeting_date          TEXT NOT NULL,
+            snapshot_date         TEXT NOT NULL,
+            match_method          TEXT NOT NULL,
+            matched_items_json    TEXT NOT NULL,
+            unplanned_work_json   TEXT NOT NULL,
+            blockers_json         TEXT NOT NULL,
+            off_board_ratio       REAL,
+            dropped_item_ids_json TEXT NOT NULL,
+            llm_provider          TEXT NOT NULL,
+            llm_model             TEXT NOT NULL,
+            llm_mode              TEXT NOT NULL CHECK (llm_mode IN ('local', 'external')),
+            attempts              INTEGER NOT NULL,
+            status                TEXT NOT NULL CHECK (status IN ('success', 'failed')),
+            error                 TEXT,
+            meeting_sha256        TEXT NOT NULL,
+            created_at            TEXT NOT NULL,
+            updated_at            TEXT NOT NULL,
+            UNIQUE (meeting_id, member_email)
+        )
+        """,
+        "CREATE INDEX ix_recon_member ON standup_reconciliations (member_email, meeting_date)",
+        "CREATE INDEX ix_recon_snapshot ON standup_reconciliations (snapshot_date)",
+    ),
 )
 
 LATEST_SCHEMA_VERSION = len(MIGRATIONS)
@@ -343,6 +394,16 @@ def latest_snapshot_date(conn: sqlite3.Connection) -> str | None:
     return row[0] if row and row[0] else None
 
 
+def snapshot_on_or_before(conn: sqlite3.Connection, day: str) -> str | None:
+    """The latest successful ADO snapshot taken on or before ``day``."""
+    row = conn.execute(
+        "SELECT MAX(snapshot_date) FROM sync_runs WHERE run_type = 'ado_sync' AND status = 'success' "
+        "AND snapshot_date <= ?",
+        (day,),
+    ).fetchone()
+    return row[0] if row and row[0] else None
+
+
 def list_snapshot_dates(conn: sqlite3.Connection) -> list[str]:
     return [
         r[0]
@@ -498,3 +559,175 @@ def get_digest(conn: sqlite3.Connection, digest_date: str | None = None) -> dict
     item = dict(row)
     item["payload"] = json.loads(item.pop("payload_json"))
     return item
+
+
+# --------------------------------------------------------------------------- Circleback standups (Phase 3)
+
+_MEETING_JSON_COLUMNS = ("attendees", "action_items", "transcript")
+_RECON_JSON_COLUMNS = ("matched_items", "unplanned_work", "blockers", "dropped_item_ids")
+
+
+def meeting_versions(conn: sqlite3.Connection, meeting_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """``remote_updated_at`` and ``content_sha256`` of already-stored meetings (dedupe before fetching)."""
+    if not meeting_ids:
+        return {}
+    marks = ", ".join("?" for _ in meeting_ids)
+    rows = conn.execute(
+        f"SELECT meeting_id, remote_updated_at, content_sha256 FROM circleback_meetings "  # noqa: S608
+        f"WHERE meeting_id IN ({marks})",
+        tuple(meeting_ids),
+    )
+    return {r["meeting_id"]: dict(r) for r in rows}
+
+
+def upsert_meeting(conn: sqlite3.Connection, meeting: Mapping[str, Any], *, now: str) -> str:
+    """Store a meeting; returns ``'new'``, ``'updated'`` (content changed) or ``'unchanged'``."""
+    existing = conn.execute(
+        "SELECT content_sha256 FROM circleback_meetings WHERE meeting_id = ?", (meeting["meeting_id"],)
+    ).fetchone()
+    if existing is not None and existing["content_sha256"] == meeting["content_sha256"]:
+        conn.execute(
+            "UPDATE circleback_meetings SET remote_updated_at = ? WHERE meeting_id = ?",
+            (meeting.get("remote_updated_at"), meeting["meeting_id"]),
+        )
+        return "unchanged"
+    values = (
+        meeting["meeting_id"], meeting["name"], meeting.get("started_at"), meeting["meeting_date"],
+        meeting["source"], meeting.get("url"), meeting.get("remote_updated_at"),
+        json.dumps(meeting.get("attendees") or [], sort_keys=True),
+        meeting.get("notes") or "",
+        json.dumps(meeting.get("action_items") or [], sort_keys=True),
+        json.dumps(meeting.get("transcript") or [], sort_keys=True),
+        meeting["content_sha256"], now, now,
+    )
+    conn.execute(
+        "INSERT INTO circleback_meetings (meeting_id, name, started_at, meeting_date, source, url, "
+        "remote_updated_at, attendees_json, notes, action_items_json, transcript_json, content_sha256, "
+        "ingested_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (meeting_id) DO UPDATE SET name = excluded.name, started_at = excluded.started_at, "
+        "meeting_date = excluded.meeting_date, source = excluded.source, url = excluded.url, "
+        "remote_updated_at = excluded.remote_updated_at, attendees_json = excluded.attendees_json, "
+        "notes = excluded.notes, action_items_json = excluded.action_items_json, "
+        "transcript_json = excluded.transcript_json, content_sha256 = excluded.content_sha256, "
+        "updated_at = excluded.updated_at",
+        values,
+    )
+    return "new" if existing is None else "updated"
+
+
+def _meeting_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    for col in _MEETING_JSON_COLUMNS:
+        item[col] = json.loads(item.pop(f"{col}_json"))
+    return item
+
+
+def get_meeting(conn: sqlite3.Connection, meeting_id: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM circleback_meetings WHERE meeting_id = ?", (meeting_id,)).fetchone()
+    return _meeting_row(row) if row else None
+
+
+def list_meetings(
+    conn: sqlite3.Connection, *, since_date: str | None = None, limit: int | None = None
+) -> list[dict[str, Any]]:
+    """Meetings on or after ``since_date`` (newest first)."""
+    sql = "SELECT * FROM circleback_meetings"
+    params: list[Any] = []
+    if since_date:
+        sql += " WHERE meeting_date >= ?"
+        params.append(since_date)
+    sql += " ORDER BY meeting_date DESC, started_at DESC, meeting_id"
+    if limit:
+        sql += " LIMIT ?"
+        params.append(limit)
+    return [_meeting_row(r) for r in conn.execute(sql, params)]
+
+
+def reconciliation_state(conn: sqlite3.Connection, meeting_id: str) -> dict[str, dict[str, Any]]:
+    """``member_email → {status, meeting_sha256}`` for one meeting (decides what to re-run)."""
+    rows = conn.execute(
+        "SELECT member_email, status, meeting_sha256 FROM standup_reconciliations WHERE meeting_id = ?",
+        (meeting_id,),
+    )
+    return {r["member_email"]: dict(r) for r in rows}
+
+
+def save_reconciliation(conn: sqlite3.Connection, rec: Mapping[str, Any], *, now: str) -> None:
+    """Insert or replace the reconciliation of one (meeting, member)."""
+    conn.execute(
+        "INSERT INTO standup_reconciliations (meeting_id, member_email, meeting_date, snapshot_date, match_method, "
+        "matched_items_json, unplanned_work_json, blockers_json, off_board_ratio, dropped_item_ids_json, "
+        "llm_provider, llm_model, llm_mode, attempts, status, error, meeting_sha256, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (meeting_id, member_email) DO UPDATE SET meeting_date = excluded.meeting_date, "
+        "snapshot_date = excluded.snapshot_date, match_method = excluded.match_method, "
+        "matched_items_json = excluded.matched_items_json, unplanned_work_json = excluded.unplanned_work_json, "
+        "blockers_json = excluded.blockers_json, off_board_ratio = excluded.off_board_ratio, "
+        "dropped_item_ids_json = excluded.dropped_item_ids_json, llm_provider = excluded.llm_provider, "
+        "llm_model = excluded.llm_model, llm_mode = excluded.llm_mode, attempts = excluded.attempts, "
+        "status = excluded.status, error = excluded.error, meeting_sha256 = excluded.meeting_sha256, "
+        "updated_at = excluded.updated_at",
+        (
+            rec["meeting_id"], rec["member_email"], rec["meeting_date"], rec["snapshot_date"], rec["match_method"],
+            json.dumps(rec.get("matched_items") or []),
+            json.dumps(rec.get("unplanned_work") or []),
+            json.dumps(rec.get("blockers") or []),
+            rec.get("off_board_ratio"),
+            json.dumps(rec.get("dropped_item_ids") or []),
+            rec["llm_provider"], rec["llm_model"], rec["llm_mode"], rec["attempts"], rec["status"],
+            rec.get("error"), rec["meeting_sha256"], now, now,
+        ),
+    )
+
+
+def list_reconciliations(
+    conn: sqlite3.Connection,
+    *,
+    member_email: str | None = None,
+    snapshot_date: str | None = None,
+    since_date: str | None = None,
+    until_date: str | None = None,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """Reconciliations joined with their meeting's name and start time, oldest first."""
+    clauses, params = [], []
+    for column, value, op in (
+        ("r.member_email", member_email, "="), ("r.snapshot_date", snapshot_date, "="),
+        ("r.meeting_date", since_date, ">="), ("r.meeting_date", until_date, "<="), ("r.status", status, "="),
+    ):
+        if value is not None:
+            clauses.append(f"{column} {op} ?")
+            params.append(value)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        "SELECT r.*, m.name AS meeting_name, m.started_at AS meeting_started_at, m.url AS meeting_url "
+        "FROM standup_reconciliations r JOIN circleback_meetings m USING (meeting_id) "  # noqa: S608
+        f"{where} ORDER BY r.meeting_date, m.started_at, r.meeting_id, r.member_email",
+        params,
+    )
+    result = []
+    for r in rows:
+        item = dict(r)
+        for col in _RECON_JSON_COLUMNS:
+            item[col] = json.loads(item.pop(f"{col}_json"))
+        result.append(item)
+    return result
+
+
+def item_progress_rows(
+    conn: sqlite3.Connection, work_item_ids: Sequence[int], from_date: str, to_date: str
+) -> dict[int, list[dict[str, Any]]]:
+    """State and effort of ``work_item_ids`` in every snapshot within ``[from_date, to_date]``, oldest first."""
+    if not work_item_ids:
+        return {}
+    marks = ", ".join("?" for _ in work_item_ids)
+    rows = conn.execute(
+        "SELECT work_item_id, snapshot_date, state, remaining_work, completed_work, assigned_to_email "
+        f"FROM work_item_snapshots WHERE snapshot_date BETWEEN ? AND ? AND work_item_id IN ({marks}) "  # noqa: S608
+        "ORDER BY work_item_id, snapshot_date",
+        (from_date, to_date, *work_item_ids),
+    )
+    result: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        result.setdefault(r["work_item_id"], []).append(dict(r))
+    return result

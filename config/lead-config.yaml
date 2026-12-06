@@ -84,12 +84,20 @@ llm:
 #   allow_external_api: true
 #   redact_emails: true
 
-circleback:                              # Phase 3
+# Phase 3: standup ingestion. Two modes:
+#   api_poll : the "Ingest standups" button or `python -m app.cli ingest-circleback` (scheduled in Phase 4)
+#              GET https://circleback.ai/api/meetings. Needs CIRCLEBACK_API_KEY in .env.
+#   webhook  : Circleback POSTs to /api/webhooks/circleback. Needs CIRCLEBACK_WEBHOOK_SECRET in .env
+#              (every request's X-Signature HMAC is verified; unsigned input is refused).
+#              The dashboard stays on 127.0.0.1: expose ONLY that one path through your reverse
+#              proxy or tunnel, never the whole dashboard.
+# Either way, exported JSON can be imported offline: `python -m app.cli ingest-circleback --file x.json`.
+circleback:
   enabled: false
   mode: "api_poll"                       # "api_poll" or "webhook"
-  meeting_name_filter: "standup"         # case-insensitive match on meeting name
-  lookback_days: 2
-  fuzzy_match_threshold: 0.85            # speaker/attendee → ADO roster matching
+  meeting_name_filter: "standup"         # case-insensitive substring of the meeting name; "" = all
+  lookback_days: 2                       # meetings this many days back are fetched/reconciled (1–30)
+  fuzzy_match_threshold: 0.85            # speaker/attendee → ADO roster name matching (email first)
 
 thresholds:                              # Phase 2–4 (working days = Mon–Fri minus holidays)
   stall_days_limit: 3

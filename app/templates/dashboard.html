@@ -174,6 +174,12 @@
     .field { font-size: 12px; color: var(--ink-2); }
     .role-chip { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 4px; background: var(--chip); }
     .no-rows { padding: 14px 16px; color: var(--ink-2); }
+    .rep + .rep { margin-top: 4px; }
+    .ratio { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .ratio-track { width: 56px; height: 8px; border-left: 1px solid var(--baseline); display: inline-flex; align-items: center; }
+    .ratio-bar { display: block; height: 8px; width: calc(var(--w) * 1%); min-width: 1px; background: var(--series-1);
+                 border-radius: 0 4px 4px 0; }
+    .kpis + .card { margin-top: 16px; }
 
     #tip { position: absolute; z-index: 50; max-width: 340px; background: var(--ink); color: var(--surface);
            padding: 6px 9px; border-radius: 6px; font-size: 12.5px; line-height: 1.4; pointer-events: none;
@@ -224,6 +230,10 @@
     <button type="button" class="btn secondary" data-action="/api/drift/evaluate"
             data-steps="Evaluating drift">Evaluate drift</button>
     {% endif %}
+    {% if standups.enabled %}
+    <button type="button" class="btn secondary" data-action="/api/ingest/circleback{% if snapshot_date %} /api/drift/evaluate{% endif %}"
+            data-steps="{{ 'Polling Circleback and reconciling standups' if standups.mode == 'api_poll' else 'Reconciling pending standups' }}|Evaluating drift">Ingest standups</button>
+    {% endif %}
     <span id="action-status" class="status" role="status" aria-live="polite"></span>
     {% if has_digest %}
     <span class="links">Latest digest:
@@ -266,6 +276,7 @@
     <button type="button" role="tab" id="tab-items" data-tab="items" aria-controls="panel-items" aria-selected="false" tabindex="-1">Work items<span class="n">{{ view['items']|length }}</span></button>
     <button type="button" role="tab" id="tab-team" data-tab="team" aria-controls="panel-team" aria-selected="false" tabindex="-1">Team<span class="n">{{ view.members|length }}</span></button>
     <button type="button" role="tab" id="tab-drift" data-tab="drift" aria-controls="panel-drift" aria-selected="false" tabindex="-1">Drift &amp; changes<span class="n">{{ view.alerts|length }}</span></button>
+    <button type="button" role="tab" id="tab-standups" data-tab="standups" aria-controls="panel-standups" aria-selected="false" tabindex="-1">Standups<span class="n">{{ standups.rows|length }}</span></button>
   </nav>
 
   {# ============================================================== Overview #}
@@ -454,7 +465,8 @@
       <div class="head"><h2>Drift alerts</h2>
         <p class="subtitle">
           {% if drift.evaluated %}Evaluated {{ drift.evaluated_at }} for snapshot {{ snapshot_date }}{% if drift.previous_snapshot_date %} (previous {{ drift.previous_snapshot_date }}{% if drift.wip_baseline_date %}, WIP baseline {{ drift.wip_baseline_date }}{% endif %}){% endif %}.{% else %}Not evaluated for snapshot {{ snapshot_date }} yet.{% endif %}
-          Rules: stall ≥ {{ view.thresholds.stall_days_limit }} working days without ADO activity on a committed item; WIP +{{ view.thresholds.max_new_unplanned_items }} active items over {{ view.thresholds.wip_lookback_working_days }} working days while existing work is stuck; deadline within {{ view.thresholds.deadline_warning_days }} working days (overdue is high).
+          Rules: stall ≥ {{ view.thresholds.stall_days_limit }} working days without ADO activity on a committed item; WIP +{{ view.thresholds.max_new_unplanned_items }} active items over {{ view.thresholds.wip_lookback_working_days }} working days while existing work is stuck; deadline within {{ view.thresholds.deadline_warning_days }} working days (overdue is high).{% if standups.enabled %}
+          Standups: focus deviation when at least {{ standups.focus_pct }}% of reported effort is off the board and no committed item moved since the previous working day; silent slippage when progress is reported in {{ view.thresholds.silent_slippage_standups }}+ consecutive standups while the item's state and effort stay unchanged in ADO.{% endif %}
         </p></div>
       {% if view.alerts %}
       <div class="filters" data-filters="alerts-table" role="search" aria-label="Filter alerts">
@@ -511,13 +523,87 @@
       {% endif %}
     </div>
   </section>
+
+  {# ============================================================== Standups #}
+  {% set su = standups %}
+  <section id="panel-standups" role="tabpanel" aria-labelledby="tab-standups">
+    {% if not su.enabled %}
+      <div class="notice st-warning">{{ icon('warning') }}<div class="grow">Circleback ingestion is off. Set <code>circleback.enabled: true</code> in <code>lead-config.yaml</code> to reconcile standup notes with the board.</div></div>
+    {% endif %}
+    {% if su.last_run and su.last_run.status == 'failed' %}
+      <div class="notice st-critical" role="alert">{{ icon('critical') }}<div class="grow">Last standup ingestion failed at {{ su.last_run.finished_at }}: {{ su.last_run.error }}</div></div>
+    {% endif %}
+    <section class="kpis" aria-label="Standup figures">
+      {% for k in su.kpis %}
+      <div class="kpi{% if k.status %} st-{{ k.status }}{% endif %}">
+        <div class="label">{% if k.status %}{{ icon(k.status) }}{% endif %}{{ k.label }}</div>
+        <div class="value">{{ k.value }}</div>
+        <div class="sub">{{ k.sub }}</div>
+      </div>
+      {% endfor %}
+    </section>
+    <div class="card flush">
+      <div class="head"><h2>Standup reconciliation</h2>
+        <p class="subtitle">
+          Circleback meetings whose name contains “{{ su.name_filter }}” ({{ 'API polling' if su.mode == 'api_poll' else 'webhook' }}), last {{ su.window_days }} days.
+          The {{ llm.provider }} / {{ llm.model }} model ({{ 'local' if llm.mode == 'local' else 'external API' }}) only extracts what each member reported;
+          work item ids are checked against the member's active ADO items, and alerts are computed by deterministic rules.
+          {% if su.last_run %}Last ingestion: {{ su.last_run.status }} at {{ su.last_run.finished_at or su.last_run.started_at }}.{% endif %}
+        </p></div>
+      {% if su.rows %}
+      <div class="filters" data-filters="standups-table" data-hash="standups" role="search" aria-label="Filter standups">
+        <input type="search" data-filter="q" data-match="text" placeholder="Search member, work item, blocker…" aria-label="Search standups">
+        <select data-filter="member" aria-label="Member"><option value="">All members</option>
+          {% for key, name in su.filters.members %}<option value="{{ key }}">{{ name }}</option>{% endfor %}</select>
+        <select data-filter="status" aria-label="Status"><option value="">Any status</option>
+          {% for key, label in su.filters.statuses %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+        <button type="button" class="btn secondary" data-reset>Reset</button>
+        <span class="count" data-count aria-live="polite"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data sortable" id="standups-table">
+          <thead><tr>{{ sort_th('Standup') }}{{ sort_th('Member') }}{{ sort_th('Status') }}<th>Reported on board items</th>{{ sort_th('Off-board', 'num', True) }}<th>Unplanned work</th><th>Blockers</th></tr></thead>
+          <tbody>
+          {% for r in su.rows %}
+            <tr data-q="{{ r.search }}" data-member="{{ r.member_key }}" data-status="{{ r.status_key }}">
+              <td data-sort="{{ r.meeting_date }} {{ r.id }}">{{ r.meeting_date }}
+                <div class="field">{% if r.meeting_url %}<a href="{{ r.meeting_url }}" target="_blank" rel="noopener noreferrer">{{ r.meeting_name }}</a>{% else %}{{ r.meeting_name }}{% endif %}</div></td>
+              <td data-sort="{{ r.member_name }}">{{ r.member_name }}<div class="field" title="How this participant was matched to the ADO roster">matched by {{ r.match_method|replace('_', ' ') }}</div></td>
+              <td data-sort="{{ r.status_key }}"><span class="sev st-{{ r.status }}">{{ icon(r.status) }}{{ r.status_label }}</span>{% if r.attempts > 1 %}<div class="field">{{ r.attempts }} attempts</div>{% endif %}</td>
+              <td>
+                {% if r.status_key == 'failed' %}<span class="muted">{{ r.error }}</span>
+                {% else %}
+                  {% for m in r.matched %}<div class="rep"><a href="{{ workitem_url }}{{ m.id }}" target="_blank" rel="noopener">#{{ m.id }}</a> {{ m.title }}{% if m.summary %}<div class="field">{{ m.summary }}</div>{% endif %}</div>
+                  {% else %}<span class="muted">No board items mentioned</span>{% endfor %}
+                  {% if r.dropped %}<div class="note">Ignored ids not assigned to this member: {{ r.dropped|join(', ') }}</div>{% endif %}
+                {% endif %}
+              </td>
+              <td class="num" data-sort="{{ r.ratio if r.ratio is not none else '' }}">
+                {% if r.ratio is not none %}
+                  <span class="ratio" tabindex="0" data-tip="{{ r.member_name }}: {{ r.ratio_pct }}% of reported effort was not on their ADO items (LLM estimate)"><span class="ratio-track" aria-hidden="true"><span class="ratio-bar" style="--w: {{ r.ratio_pct }}"></span></span>{{ r.ratio_pct }}%</span>
+                  {% if r.ratio_over %}<div class="note">{{ icon('serious') }}At or above the {{ su.focus_pct }}% limit</div>{% endif %}
+                {% else %}–{% endif %}
+              </td>
+              <td>{% for u in r.unplanned %}<div class="rep">{{ u }}</div>{% else %}<span class="muted">–</span>{% endfor %}</td>
+              <td>{% for b in r.blockers %}<div class="rep">{{ b }}</div>{% else %}<span class="muted">–</span>{% endfor %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="no-rows" id="standups-table-empty" hidden>No standups match these filters.</div>
+      {% else %}
+      <div class="no-rows">No standups reconciled in the last {{ su.window_days }} days.{% if su.enabled %} {% if su.mode == 'api_poll' %}Click <b>Ingest standups</b> to poll Circleback.{% else %}Meetings arrive through the Circleback webhook.{% endif %}{% endif %}</div>
+      {% endif %}
+    </div>
+  </section>
   {% endif %}
 </main>
 
 <footer>
   v{{ version }} · Last sync:
   {% if last_run %}{{ last_run.status }} at {{ last_run.finished_at or last_run.started_at }}{% else %}never{% endif %}
-  · Roster discovered from Azure DevOps (no static roster) · Read-only ADO access · Alerts are deterministic (no LLM)
+  · Roster discovered from Azure DevOps (no static roster) · Read-only ADO access · Alerts are deterministic; the LLM only extracts JSON from standup notes
 </footer>
 
 <div id="tip" role="tooltip" hidden></div>
