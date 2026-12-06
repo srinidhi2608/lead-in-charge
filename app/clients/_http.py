@@ -1,4 +1,7 @@
-"""Shared httpx retry helper: honours ``Retry-After`` on 429/503 and backs off on 5xx/transport errors."""
+"""Shared httpx retry helper: honours ``Retry-After`` on 429/503 and backs off on 5xx/transport errors.
+
+TLS certificate verification failures are raised immediately (retrying cannot fix them).
+"""
 
 from __future__ import annotations
 
@@ -10,6 +13,8 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
+
+from app.clients.tls import is_tls_verification_error
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +57,8 @@ def request_with_retry(
         try:
             response = client.request(method, url, **kwargs)
         except httpx.TransportError as exc:
-            if attempt >= max_attempts:
+            # Certificate verification failures are configuration problems, never transient.
+            if attempt >= max_attempts or is_tls_verification_error(exc):
                 raise
             delay = backoff_base * (2 ** (attempt - 1))
             logger.warning("Transport error on %s %s (%s); retrying in %.1fs", method, _safe(url), exc, delay)

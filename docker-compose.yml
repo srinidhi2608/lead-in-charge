@@ -23,6 +23,7 @@ services:
     volumes:
       - ./config/lead-config.yaml:/app/config/lead-config.yaml:ro
       - ./data:/app/data
+      - ./certs:/app/certs:ro                # optional corporate root CA(s) for HTTPS inspection
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"   # dashboard has no auth: keep it on localhost
     extra_hosts:

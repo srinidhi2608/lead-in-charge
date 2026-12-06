@@ -8,6 +8,7 @@ Sprint Capacity APIs. All HTTP goes through an injectable ``httpx.Client`` (resp
 from __future__ import annotations
 
 import logging
+import ssl
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from app.clients._http import request_with_retry
+from app.clients.tls import default_ssl_context, is_tls_verification_error, tls_failure_hint
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,10 @@ class AdoApiError(AdoError):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class AdoTLSError(AdoApiError):
+    """The TLS certificate chain could not be verified (typically corporate HTTPS inspection)."""
 
 
 class AdoReadOnlyViolation(AdoError):
@@ -130,6 +136,7 @@ class AdoClient:
         base_url: str = "https://dev.azure.com",
         api_version: str = "7.1",
         http_client: httpx.Client | None = None,
+        ssl_context: ssl.SSLContext | None = None,
         timeout: float = 30.0,
         page_size: int = 100,
         max_attempts: int = 3,
@@ -140,7 +147,7 @@ class AdoClient:
                 "ADO_PAT is not set. Add a read-only PAT (Work Items: Read, Project and Team: Read) to .env."
             )
         self._owns_client = http_client is None
-        self._http = http_client or httpx.Client(timeout=timeout)
+        self._http = http_client or httpx.Client(timeout=timeout, verify=ssl_context or default_ssl_context())
         self._auth = httpx.BasicAuth("", pat)
         self._api_version = api_version
         self._page_size = page_size
@@ -192,6 +199,8 @@ class AdoClient:
                 **kwargs,
             )
         except httpx.HTTPError as exc:
+            if is_tls_verification_error(exc):
+                raise AdoTLSError(tls_failure_hint(urlsplit(url).hostname or url, exc)) from exc
             raise AdoApiError(f"Could not reach Azure DevOps ({type(exc).__name__}): {exc}") from exc
 
     @staticmethod

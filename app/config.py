@@ -349,9 +349,11 @@ class Secrets(BaseSettings):
     @field_validator("*", mode="before")
     @classmethod
     def _blank_is_unset(cls, v: Any) -> Any:
-        # ``.env.example`` copies leave keys blank (``ADO_PAT=``): treat those as unset.
-        if isinstance(v, str) and not v.strip():
-            return None
+        # ``.env.example`` copies leave keys blank (``ADO_PAT=``): treat those as unset. Also trim
+        # stray whitespace / ``\r`` (Windows CRLF ``.env`` files) that would corrupt auth headers.
+        if isinstance(v, str):
+            v = v.strip()
+            return v or None
         return v
 
     @field_validator("ollama_base_url", mode="after")

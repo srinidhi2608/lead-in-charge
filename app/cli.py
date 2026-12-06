@@ -1,7 +1,7 @@
 """Command-line entrypoint: ``python -m app.cli <command>``.
 
-Commands: ``init-db``, ``check-config``, ``sync-ado``. Exit codes: 0 ok, 1 config error,
-2 run failure.
+Commands: ``init-db``, ``check-config``, ``check-tls``, ``sync-ado``. Exit codes: 0 ok,
+1 config error, 2 run failure.
 """
 
 from __future__ import annotations
@@ -9,9 +9,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from urllib.parse import urlsplit
 
 from app import __version__, db
 from app.clients.ado_client import AdoError
+from app.clients.tls import (
+    TLSConfigError,
+    default_ssl_context,
+    extra_ca_location,
+    find_extra_ca_files,
+    probe_tls,
+)
 from app.config import ConfigError, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services.sync_service import run_ado_sync
 
@@ -25,7 +33,38 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init-db", help="Create or migrate the SQLite database")
     sub.add_parser("check-config", help="Validate lead-config.yaml and print the effective mode")
     sub.add_parser("sync-ado", help="Run one ADO Area Path discovery + snapshot sync")
+    tls = sub.add_parser("check-tls", help="Diagnose HTTPS trust (corporate proxy / antivirus inspection)")
+    tls.add_argument("urls", nargs="*", help="URLs to probe (default: the configured ADO base URL)")
     return parser
+
+
+def check_tls(urls: list[str]) -> int:
+    location = extra_ca_location()
+    files = find_extra_ca_files(location)
+    print(f"Extra CA certificates ({location}): " + (", ".join(f.name for f in files) if files else "none"))
+    try:
+        ctx = default_ssl_context()
+    except TLSConfigError as exc:
+        print(f"CA ERROR: {exc}", file=sys.stderr)
+        return 1
+    failures = 0
+    for url in urls:
+        parts = urlsplit(url if "://" in url else f"https://{url}")
+        host, port = parts.hostname or url, parts.port or 443
+        result = probe_tls(host, port, ctx=ctx)
+        print(f"{host}:{port}  {'OK  ' if result.ok else 'FAIL'}  {result.detail}")
+        for cert in result.presented_chain:
+            print(f"    presented: subject: {cert['subject']}\n               issuer:  {cert['issuer']}")
+        if not result.ok:
+            failures += 1
+    if failures:
+        print(
+            "\nIf verification failed with a 'self-signed certificate in certificate chain', HTTPS is being\n"
+            "inspected by a proxy, VPN or antivirus. Export the root CA named in the 'issuer' lines above\n"
+            "(Windows: certmgr.msc > Trusted Root Certification Authorities > Export, Base-64 .CER), save it\n"
+            "in ./certs/ and restart: docker compose up -d --force-recreate"
+        )
+    return 2 if failures else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,6 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging(runtime.log_level)
     config_path = args.config or runtime.config_path
     db_path = args.db or runtime.db_path
+
+    if args.command == "check-tls" and args.urls:
+        return check_tls(args.urls)
 
     if args.command == "init-db":
         version = db.init_db(db_path)
@@ -45,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"CONFIG ERROR: {exc}", file=sys.stderr)
         return 1
+
+    if args.command == "check-tls":
+        return check_tls([cfg.ado.base_url])
 
     if args.command == "check-config":
         leave = cfg.lead_governance.leave_mode

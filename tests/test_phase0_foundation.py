@@ -229,6 +229,7 @@ def test_compose_contract() -> None:
     svc = compose["services"]["governance-agent"]
     assert "./config/lead-config.yaml:/app/config/lead-config.yaml:ro" in svc["volumes"]
     assert "./data:/app/data" in svc["volumes"]
+    assert "./certs:/app/certs:ro" in svc["volumes"]  # corporate root CAs, read-only
     assert "host.docker.internal:host-gateway" in svc["extra_hosts"]
     assert all(str(p).startswith("127.0.0.1:") for p in svc["ports"])
     assert svc["env_file"][0]["path"] == ".env"

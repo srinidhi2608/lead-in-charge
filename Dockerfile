@@ -39,10 +39,12 @@ ARG APP_UID=1000
 ARG APP_GID=1000
 RUN groupadd --gid "${APP_GID}" app \
  && useradd --uid "${APP_UID}" --gid app --home-dir /app --no-create-home --shell /usr/sbin/nologin app \
- && mkdir -p /app/data \
+ && mkdir -p /app/data /app/certs \
  && chown app:app /app/data
+# EXTRA_CA_CERTS: corporate root CAs (./certs, mounted read-only) added on top of the public CAs.
 ENV CONFIG_PATH=/app/config/lead-config.yaml \
-    DB_PATH=/app/data/pulse_history.db
+    DB_PATH=/app/data/pulse_history.db \
+    EXTRA_CA_CERTS=/app/certs
 USER app
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

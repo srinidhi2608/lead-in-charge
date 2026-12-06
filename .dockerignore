@@ -4,6 +4,7 @@
 .env.*
 .venv
 data
+certs
 **/__pycache__
 **/*.py[cod]
 .pytest_cache

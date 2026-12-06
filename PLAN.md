@@ -181,6 +181,23 @@ python -m app.cli sync-ado   # against a real org, with ADO_PAT set (manual and 
   - The mock saw only GETs plus the WIQL and batch POSTs.
 - [ ] Sync against a real ADO org with a read-only PAT. This is manual and was not possible from the sandbox.
 
+**Post-review fix (2026-12-06): corporate HTTPS inspection.** A real-org sync from the lead's Windows host failed with
+`CERTIFICATE_VERIFY_FAILED: self-signed certificate in certificate chain`. A proxy or antivirus on that network
+re-signs TLS traffic.
+- [x] `app/clients/tls.py`: certifi's public CAs plus every PEM or DER `.pem`/`.crt`/`.cer` file in `EXTRA_CA_CERTS`.
+  - The default location is `./certs`; in the container it is `/app/certs`, mounted read-only.
+  - Verification is never disabled.
+  - A CA file that cannot be loaded stops startup.
+  - `/health` reports `tls.extra_ca_files`.
+- [x] Certificate failures are not retried. ADO raises `AdoTLSError` with an actionable hint, which the API returns as 502 and the dashboard shows.
+- [x] `python -m app.cli check-tls [URL…]` reports the verified issuer, or the issuer actually presented by the network.
+- [x] Secrets are trimmed of whitespace and `\r`, so `.env` files with Windows CRLF line endings work.
+- [x] Verified with `tests/test_tls_trust.py` (12 tests), giving 75 passed in total.
+- [x] Verified end-to-end in the container against an HTTPS mock ADO presenting an interception-style chain:
+  - With an empty `./certs`, the sync fails with the hint, makes no retries, and `check-tls` names the intercepting CA.
+  - After adding a DER `.cer` export and restarting, the sync succeeds.
+  - Hostname mismatches are still rejected.
+
 ---
 
 ## Phase 2: Daily Progress Delta & Deterministic Drift Engine

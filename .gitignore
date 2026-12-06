@@ -3,6 +3,11 @@
 .env.*
 !.env.example
 
+# Corporate root CA files (site-specific; keep out of git)
+certs/*
+!certs/.gitkeep
+!certs/README.md
+
 # Runtime data (SQLite volume)
 data/*
 !data/.gitkeep

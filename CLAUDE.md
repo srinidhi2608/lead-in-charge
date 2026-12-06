@@ -18,6 +18,7 @@ docker build --target test -t dga-test . && docker run --rm dga-test   # pytest 
 python -m app.cli init-db                          # create/migrate data/pulse_history.db
 python -m app.cli sync-ado                         # one-off ADO sync (Phase 1)
 python -m app.cli check-config                     # validate YAML (exit 1 on any guardrail violation)
+python -m app.cli check-tls                        # diagnose HTTPS trust (corporate proxy / antivirus)
 ```
 
 Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml`.
@@ -25,9 +26,16 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
 - **`./data` must be writable by the container user.** It runs as uid/gid 1000 by
   default. If your host user differs, set `APP_UID`/`APP_GID` in `.env`
   (`id -u` / `id -g`).
-- **Behind a TLS-inspecting proxy, give pip your CA for the build only:**
-  `docker build --secret id=build_ca,src=/path/to/ca.pem .` The CA is used only
-  during the build and never stored in the image.
+- **Behind a TLS-inspecting proxy or antivirus** (the symptom is
+  `CERTIFICATE_VERIFY_FAILED: self-signed certificate in certificate chain`):
+  - At runtime, drop the corporate root CA (PEM or DER) into `./certs/`.
+    `app/clients/tls.py` adds it to certifi's public CAs. Diagnose with
+    `python -m app.cli check-tls`; the steps are in `certs/README.md`.
+  - For the build, if `pip` fails: `docker build --secret id=build_ca,src=/path/to/ca.pem .`
+    The CA is used only during the build and never stored in the image.
+  - Never set `verify=False` and never replace the trust store.
+  - Every outbound client (ADO now; Circleback, LLM and Graph later) must use
+    `default_ssl_context()`.
 
 ## Non-negotiable guardrails (tests enforce these; never weaken them)
 

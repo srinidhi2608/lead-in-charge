@@ -22,6 +22,7 @@ from fastapi.templating import Jinja2Templates
 
 from app import __version__, db
 from app.clients.ado_client import AdoConfigurationError, AdoError
+from app.clients.tls import default_ssl_context, extra_ca_location, find_extra_ca_files
 from app.config import AppConfig, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services.sync_service import SyncAlreadyRunning, run_ado_sync
 
@@ -83,6 +84,7 @@ def create_app(
         configure_logging(runtime.log_level)
         cfg = config or load_config(runtime.config_path)  # ConfigError → refuse to start
         path = db_path or runtime.db_path
+        default_ssl_context()  # fail fast on an unreadable CA file in ./certs (TLSConfigError)
         version = db.init_db(path)
         app.state.ctx = AppContext(config=cfg, secrets=secrets or Secrets(), db_path=path)
         logger.info(
@@ -109,6 +111,7 @@ def create_app(
             "schema_version": schema,
             "config_loaded": True,
             "llm": {"provider": ctx.config.llm.provider, "model": ctx.config.llm.model, "mode": ctx.config.llm.mode},
+            "tls": {"extra_ca_files": len(find_extra_ca_files(extra_ca_location()))},
         }
         return JSONResponse(body, status_code=200 if db_status == "ok" else 503)
 
