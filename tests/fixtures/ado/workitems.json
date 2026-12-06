@@ -1,0 +1,166 @@
+{
+  "count": 7,
+  "value": [
+    {
+      "id": 101,
+      "rev": 3,
+      "fields": {
+        "System.Id": 101,
+        "System.Title": "Implement card tokenization",
+        "System.WorkItemType": "Task",
+        "System.State": "Active",
+        "System.AreaPath": "Payments Platform\\Checkout",
+        "System.IterationPath": "Payments Platform\\Sprint 42",
+        "System.CreatedDate": "2026-11-20T09:00:00.13Z",
+        "System.ChangedDate": "2026-12-04T10:15:30.123Z",
+        "Microsoft.VSTS.Common.Priority": 2,
+        "System.AssignedTo": {
+          "displayName": "Alex Alpha",
+          "uniqueName": "dev.alpha@example.com",
+          "id": "id-alpha",
+          "descriptor": "aad.id-alpha"
+        },
+        "Microsoft.VSTS.Common.Activity": "Development",
+        "Microsoft.VSTS.Scheduling.RemainingWork": 6.0,
+        "Microsoft.VSTS.Scheduling.OriginalEstimate": 16.0,
+        "Microsoft.VSTS.Scheduling.CompletedWork": 10.0,
+        "Microsoft.VSTS.Scheduling.TargetDate": "2026-12-10T00:00:00Z"
+      },
+      "url": "https://dev.azure.com/contoso-test/_apis/wit/workItems/101"
+    },
+    {
+      "id": 102,
+      "rev": 3,
+      "fields": {
+        "System.Id": 102,
+        "System.Title": "Regression suite for refunds",
+        "System.WorkItemType": "Task",
+        "System.State": "Active",
+        "System.AreaPath": "Payments Platform\\Checkout",
+        "System.IterationPath": "Payments Platform\\Sprint 42",
+        "System.CreatedDate": "2026-11-20T09:00:00.13Z",
+        "System.ChangedDate": "2026-12-04T10:15:30.123Z",
+        "Microsoft.VSTS.Common.Priority": 2,
+        "System.AssignedTo": {
+          "displayName": "Blair Bravo",
+          "uniqueName": "qa.bravo@example.com",
+          "id": "id-bravo",
+          "descriptor": "aad.id-bravo"
+        },
+        "Microsoft.VSTS.Common.Activity": "Testing",
+        "Microsoft.VSTS.Scheduling.RemainingWork": 4,
+        "Microsoft.VSTS.Scheduling.DueDate": "2026-12-11T18:30:00Z"
+      },
+      "url": "https://dev.azure.com/contoso-test/_apis/wit/workItems/102"
+    },
+    {
+      "id": 103,
+      "rev": 3,
+      "fields": {
+        "System.Id": 103,
+        "System.Title": "Verify 3DS challenge flow",
+        "System.WorkItemType": "Test Case",
+        "System.State": "Design",
+        "System.AreaPath": "Payments Platform\\Checkout",
+        "System.IterationPath": "Payments Platform\\Sprint 42",
+        "System.CreatedDate": "2026-11-20T09:00:00.13Z",
+        "System.ChangedDate": "2026-12-04T10:15:30.123Z",
+        "Microsoft.VSTS.Common.Priority": 2,
+        "System.AssignedTo": {
+          "displayName": "Blair Bravo",
+          "uniqueName": "qa.bravo@example.com",
+          "id": "id-bravo",
+          "descriptor": "aad.id-bravo"
+        }
+      },
+      "url": "https://dev.azure.com/contoso-test/_apis/wit/workItems/103"
+    },
+    {
+      "id": 104,
+      "rev": 3,
+      "fields": {
+        "System.Id": 104,
+        "System.Title": "Mobile crash on pay button",
+        "System.WorkItemType": "Bug",
+        "System.State": "Active",
+        "System.AreaPath": "Payments Platform\\Checkout\\Mobile",
+        "System.IterationPath": "Payments Platform\\Sprint 42",
+        "System.CreatedDate": "2026-11-20T09:00:00.13Z",
+        "System.ChangedDate": "2026-12-04T10:15:30.123Z",
+        "Microsoft.VSTS.Common.Priority": 2,
+        "System.AssignedTo": {
+          "displayName": "Casey Charlie",
+          "uniqueName": "mobile.charlie@example.com",
+          "id": "id-charlie",
+          "descriptor": "aad.id-charlie"
+        },
+        "Microsoft.VSTS.Scheduling.FinishDate": "2026-12-09T00:00:00Z",
+        "Microsoft.VSTS.Scheduling.StoryPoints": 3
+      },
+      "url": "https://dev.azure.com/contoso-test/_apis/wit/workItems/104"
+    },
+    {
+      "id": 105,
+      "rev": 3,
+      "fields": {
+        "System.Id": 105,
+        "System.Title": "Spike: wallet provider evaluation",
+        "System.WorkItemType": "User Story",
+        "System.State": "Committed",
+        "System.AreaPath": "Payments Platform\\Checkout",
+        "System.IterationPath": "Payments Platform\\Sprint 42",
+        "System.CreatedDate": "2026-11-20T09:00:00.13Z",
+        "System.ChangedDate": "2026-12-04T10:15:30.123Z",
+        "Microsoft.VSTS.Common.Priority": 2,
+        "System.AssignedTo": {
+          "displayName": "Dana Delta",
+          "uniqueName": "contractor.delta@example.com",
+          "id": "id-delta",
+          "descriptor": "aad.id-delta"
+        },
+        "Microsoft.VSTS.Scheduling.TargetDate": "2026-12-18T00:00:00Z",
+        "Microsoft.VSTS.Scheduling.StoryPoints": 5
+      },
+      "url": "https://dev.azure.com/contoso-test/_apis/wit/workItems/105"
+    },
+    {
+      "id": 106,
+      "rev": 3,
+      "fields": {
+        "System.Id": 106,
+        "System.Title": "Triage checkout backlog",
+        "System.WorkItemType": "Task",
+        "System.State": "New",
+        "System.AreaPath": "Payments Platform\\Checkout",
+        "System.IterationPath": "Payments Platform\\Sprint 42",
+        "System.CreatedDate": "2026-11-20T09:00:00.13Z",
+        "System.ChangedDate": "2026-12-04T10:15:30.123Z",
+        "Microsoft.VSTS.Common.Priority": 2
+      },
+      "url": "https://dev.azure.com/contoso-test/_apis/wit/workItems/106"
+    },
+    {
+      "id": 107,
+      "rev": 3,
+      "fields": {
+        "System.Id": 107,
+        "System.Title": "Nightly pipeline housekeeping",
+        "System.WorkItemType": "Task",
+        "System.State": "Active",
+        "System.AreaPath": "Payments Platform\\Checkout",
+        "System.IterationPath": "Payments Platform\\Sprint 42",
+        "System.CreatedDate": "2026-11-20T09:00:00.13Z",
+        "System.ChangedDate": "2026-12-04T10:15:30.123Z",
+        "Microsoft.VSTS.Common.Priority": 2,
+        "System.AssignedTo": {
+          "displayName": "Build Bot",
+          "uniqueName": "build.bot@example.com",
+          "id": "id-bot",
+          "descriptor": "aad.id-bot"
+        },
+        "Microsoft.VSTS.Common.Activity": "Development"
+      },
+      "url": "https://dev.azure.com/contoso-test/_apis/wit/workItems/107"
+    }
+  ]
+}

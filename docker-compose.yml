@@ -1,0 +1,47 @@
+# Delivery Governance Engine
+#   docker compose up --build                            # app only (uses Ollama on the host)
+#   docker compose --profile bundled-ollama up --build   # app + bundled Ollama container
+#     then: docker compose exec ollama ollama pull mistral-nemo
+#     and set OLLAMA_BASE_URL=http://ollama:11434 in .env
+name: delivery-governance-agent
+
+services:
+  governance-agent:
+    build:
+      context: .
+      target: runtime
+      args:
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
+    image: delivery-governance-agent:local
+    env_file:
+      - path: .env          # secrets live here only (never baked into the image)
+        required: false
+    environment:
+      CONFIG_PATH: /app/config/lead-config.yaml
+      DB_PATH: /app/data/pulse_history.db
+    volumes:
+      - ./config/lead-config.yaml:/app/config/lead-config.yaml:ro
+      - ./data:/app/data
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"   # dashboard has no auth: keep it on localhost
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # reach Ollama running on the host
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["bundled-ollama"]
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  ollama-models:

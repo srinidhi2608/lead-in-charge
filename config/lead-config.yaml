@@ -1,0 +1,121 @@
+# =============================================================================
+# Delivery Governance Engine: lead configuration
+# -----------------------------------------------------------------------------
+# * Mounted READ-ONLY into the container (./config/lead-config.yaml).
+# * NO SECRETS here: PATs / API keys / Graph credentials go in .env only.
+# * NO TEAM ROSTER here: developers & testers are discovered from Azure DevOps
+#   via ado.area_path. Unknown keys are rejected at startup (fail closed).
+# Validate with:  python -m app.cli check-config
+# =============================================================================
+
+lead:
+  display_name: "Delivery Lead"          # shown on the dashboard / digest
+  email: "lead@example.com"              # lead's own mailbox (Graph drafts, Phase 4)
+  timezone: "UTC"                        # IANA tz: snapshot dates, leave window, schedules
+
+ado:
+  organization: "your-ado-org"           # https://dev.azure.com/<organization>
+  project: "YourProject"
+  area_path: "YourProject\\YourTeamArea" # backslash-separated; forward slashes also accepted
+  include_sub_areas: true                # WIQL UNDER + teams mapped to child areas
+  exclude_emails: []                     # exact or glob, e.g. ["build-svc@example.com", "*-bot@example.com"]
+  closed_states: ["Closed", "Done", "Removed"]
+  work_item_types: []                    # [] = all types; e.g. ["User Story", "Task", "Bug"]
+  target_date_fields:                    # ordered fallback; first non-empty wins, else MISSING
+    - "Microsoft.VSTS.Scheduling.TargetDate"
+    - "Microsoft.VSTS.Scheduling.DueDate"
+    - "Microsoft.VSTS.Scheduling.FinishDate"
+    # - "Custom.CommittedDate"           # custom fields are supported too
+  role_inference:                        # Dev/QA vote per active item; tie or no signal → Member
+    qa_activities: ["Testing"]
+    dev_activities: ["Development", "Design", "Deployment", "Documentation", "Requirements"]
+    qa_work_item_types: ["Test Case", "Test Plan", "Test Suite"]
+    dev_work_item_types: ["Task", "User Story", "Product Backlog Item", "Feature"]
+  committed_states: ["Active", "Committed", "In Progress", "Doing"]   # Phase 2: stall detection
+  closing_states: ["Resolved"]                                        # Phase 2: deadline-risk exemption
+  api_version: "7.1"
+
+# -----------------------------------------------------------------------------
+# LLM: used ONLY for structured JSON extraction from Circleback standup notes.
+# Default: local Ollama (no data leaves your machine). Ollama URL comes from
+# OLLAMA_BASE_URL in .env (default http://host.docker.internal:11434).
+# -----------------------------------------------------------------------------
+llm:
+  provider: "ollama"
+  model: "mistral-nemo"
+  allow_external_api: false              # MUST be true for any non-Ollama provider
+  redact_emails: true                    # emails → MEMBER_1, MEMBER_2 … before external calls
+  temperature: 0
+  timeout_seconds: 120
+
+# --- Online provider examples (replace the llm block above with ONE of these) ---
+# Keys are read from .env: LLM_API_KEY, or the provider-specific fallback named below.
+#
+# llm:                                   # OpenAI (OPENAI_API_KEY)
+#   provider: "openai"
+#   model: "gpt-4o-mini"
+#   allow_external_api: true
+#   redact_emails: true
+#
+# llm:                                   # Azure OpenAI (AZURE_OPENAI_API_KEY)
+#   provider: "azure_openai"
+#   model: "gpt-4o-mini"
+#   base_url: "https://<your-resource>.openai.azure.com"
+#   azure: { deployment: "<deployment-name>", api_version: "2024-10-21" }
+#   allow_external_api: true
+#   redact_emails: true
+#
+# llm:                                   # Google Gemini (GEMINI_API_KEY)
+#   provider: "gemini"
+#   model: "gemini-2.0-flash"
+#   allow_external_api: true
+#   redact_emails: true
+#
+# llm:                                   # Anthropic (ANTHROPIC_API_KEY)
+#   provider: "anthropic"
+#   model: "claude-haiku-5-5"
+#   allow_external_api: true
+#   redact_emails: true
+#
+# llm:                                   # Any OpenAI-compatible endpoint (LLM_API_KEY)
+#   provider: "openai_compatible"
+#   model: "<model-name>"
+#   base_url: "https://llm-gateway.example.com"
+#   allow_external_api: true
+#   redact_emails: true
+
+circleback:                              # Phase 3
+  enabled: false
+  mode: "api_poll"                       # "api_poll" or "webhook"
+  meeting_name_filter: "standup"         # case-insensitive match on meeting name
+  lookback_days: 2
+  fuzzy_match_threshold: 0.85            # speaker/attendee → ADO roster matching
+
+thresholds:                              # Phase 2–4 (working days = Mon–Fri minus holidays)
+  stall_days_limit: 3
+  max_new_unplanned_items: 2
+  wip_lookback_working_days: 5
+  deadline_warning_days: 2
+  focus_drift_ratio: 0.5
+  silent_slippage_standups: 2
+  cooldown_hours_per_member: 48
+  holidays: []                           # e.g. ["2026-12-25", "2027-01-01"]
+
+lead_governance:                         # Phase 4: dual-lock email safety
+  leave_mode:
+    enabled: false                       # lock 1
+    start_date: null                     # e.g. "2027-01-04" (inclusive, lead timezone)
+    end_date: null                       # e.g. "2027-01-15" (inclusive)
+    auto_send_outlook: false             # lock 2: false → Outlook Drafts only
+    acting_backup_email: null            # always CC'd on automated check-ins (required when enabled)
+
+graph:                                   # Phase 4: Microsoft Graph (credentials in .env)
+  enabled: false                         # false or missing creds → dry-run audit only
+  sender_mailbox: null                   # default: lead.email (a shared mailbox is recommended)
+
+schedule:                                # Phase 4: APScheduler (lead timezone; weekday NAMES required)
+  enabled: false
+  ado_sync_cron: "30 8 * * mon-fri"
+  circleback_ingest_cron: "40 8 * * mon-fri"
+  drift_eval_cron: "50 8 * * mon-fri"
+  notifier_cron: "0 9 * * mon-fri"

@@ -1,0 +1,27 @@
+{
+  "team-checkout": {
+    "field": {"referenceName": "System.AreaPath"},
+    "defaultValue": "Payments Platform\\Checkout",
+    "values": [{"value": "Payments Platform\\Checkout", "includeChildren": true}]
+  },
+  "team-mobile": {
+    "field": {"referenceName": "System.AreaPath"},
+    "defaultValue": "Payments Platform\\Checkout\\Mobile",
+    "values": [{"value": "Payments Platform\\Checkout\\Mobile", "includeChildren": false}]
+  },
+  "team-ledger": {
+    "field": {"referenceName": "System.AreaPath"},
+    "defaultValue": "Payments Platform\\Ledger",
+    "values": [{"value": "Payments Platform\\Ledger", "includeChildren": true}]
+  },
+  "team-root": {
+    "field": {"referenceName": "System.AreaPath"},
+    "defaultValue": "Payments Platform",
+    "values": [{"value": "Payments Platform", "includeChildren": true}]
+  },
+  "team-legacy": {
+    "field": {"referenceName": "System.AreaPath"},
+    "defaultValue": "Payments Platform\\Checkout-Legacy",
+    "values": [{"value": "Payments Platform\\Checkout-Legacy", "includeChildren": false}]
+  }
+}

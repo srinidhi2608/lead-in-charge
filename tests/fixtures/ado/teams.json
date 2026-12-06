@@ -1,0 +1,10 @@
+{
+  "count": 5,
+  "value": [
+    {"id": "team-checkout", "name": "Checkout Squad", "description": "Core checkout", "projectName": "Payments Platform"},
+    {"id": "team-mobile", "name": "Checkout Mobile", "description": "Mobile checkout", "projectName": "Payments Platform"},
+    {"id": "team-ledger", "name": "Ledger", "description": "Ledger team", "projectName": "Payments Platform"},
+    {"id": "team-root", "name": "Payments Platform Team", "description": "Default project team", "projectName": "Payments Platform"},
+    {"id": "team-legacy", "name": "Checkout-Legacy", "description": "Sibling area sharing a name prefix", "projectName": "Payments Platform"}
+  ]
+}

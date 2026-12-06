@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☐ · Phase 0 ☐ · Phase 1 ☐ · Phase 2 ☐ · Phase 3 ☐ · Phase 4 ☐
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Phase 2 ☐ · Phase 3 ☐ · Phase 4 ☐
 
 ---
 
@@ -45,7 +45,7 @@ Validators: a non-`ollama` provider requires `allow_external_api: true`;
 `openai_compatible` and `azure_openai` require `base_url`; `azure_openai`
 requires `azure.deployment`; when leave mode is enabled, `start_date <= end_date`
 and `acting_backup_email` are required; `auto_send_outlook` requires
-`enabled`; and the crons must be valid 5-field expressions.
+`enabled`; and the crons must be valid 5-field expressions using weekday *names* in the day-of-week field (APScheduler numbers weekdays 0 = Monday, so a standard `1-5` would fire Tue–Sat).
 
 ### Secrets and env (`.env.example`)
 
@@ -62,20 +62,20 @@ and `acting_backup_email` are required; `auto_send_outlook` requires
 ## Phase 0: Foundation & Docker
 
 **Files**
-- [ ] `.gitignore`, `.dockerignore` (ignore `.env`, `data/*` except `data/.gitkeep`, `.venv`, caches)
-- [ ] `requirements.txt`, `requirements-dev.txt`, `pytest.ini`
-- [ ] `Dockerfile`: multi-stage. The `base` stage is `python:3.12-slim` with deps. The `test` stage adds dev deps and runs pytest. The `runtime` stage (the default, built last) uses a non-root `app` user (`APP_UID`/`APP_GID` build args, default 1000), `HEALTHCHECK` on `/health`, and `uvicorn app.main:app --workers 1`.
-- [ ] `docker-compose.yml`
+- [x] `.gitignore`, `.dockerignore` (ignore `.env`, `data/*` except `data/.gitkeep`, `.venv`, caches)
+- [x] `requirements.txt`, `requirements-dev.txt`, `pytest.ini`
+- [x] `Dockerfile`: multi-stage. The `base` stage is `python:3.12-slim` with deps. The `test` stage adds dev deps and runs pytest. The `runtime` stage (the default, built last) uses a non-root `app` user (`APP_UID`/`APP_GID` build args, default 1000), `HEALTHCHECK` on `/health`, and `uvicorn app.main:app --workers 1`.
+- [x] `docker-compose.yml`
   - The `governance-agent` service builds from `.`, uses `env_file: .env` (`required: false`), mounts `./config/lead-config.yaml:/app/config/lead-config.yaml:ro` and `./data:/app/data`, sets `extra_hosts: ["host.docker.internal:host-gateway"]`, publishes on `127.0.0.1` only, and has a healthcheck.
   - The `ollama` service uses `profiles: ["bundled-ollama"]`, the `ollama/ollama` image and a named volume. To use it, set `OLLAMA_BASE_URL=http://ollama:11434`.
-- [ ] `.env.example`: every key listed above, with comments and no real values.
-- [ ] `config/lead-config.yaml`: a working local (Ollama) default, commented online-provider blocks (openai, azure_openai, gemini, anthropic, openai_compatible), and no roster.
-- [ ] `app/__init__.py` (`__version__`), `app/clients/__init__.py`, `app/services/__init__.py`
-- [ ] `app/config.py`: Pydantic models for the schema above, `load_config(path)`, `Secrets(BaseSettings)`, the `allow_external_api` validator and `resolve_llm_api_key(provider)`, which tries `LLM_API_KEY` first and then the provider-specific var.
-- [ ] `app/db.py`: `connect()`, `init_db()`, and an ordered `MIGRATIONS` list applied by `PRAGMA user_version` (WAL, foreign keys).
-- [ ] `app/main.py`: the FastAPI app with a lifespan that loads config and runs `init_db`, plus `GET /health`.
-- [ ] `app/cli.py`: an argparse CLI with `init-db` and `check-config`.
-- [ ] `data/.gitkeep`
+- [x] `.env.example`: every key listed above, with comments and no real values.
+- [x] `config/lead-config.yaml`: a working local (Ollama) default, commented online-provider blocks (openai, azure_openai, gemini, anthropic, openai_compatible), and no roster.
+- [x] `app/__init__.py` (`__version__`), `app/clients/__init__.py`, `app/services/__init__.py`
+- [x] `app/config.py`: Pydantic models for the schema above (`extra="forbid"`), `load_config(path)`, which raises `ConfigError`, `Secrets(BaseSettings)`, the `allow_external_api` validator and `Secrets.llm_api_key_for(provider)`, which tries `LLM_API_KEY` first and then the provider-specific var. Blank env values count as unset.
+- [x] `app/db.py`: `connect()`, `init_db()`, and an ordered `MIGRATIONS` list applied by `PRAGMA user_version` (WAL, foreign keys).
+- [x] `app/main.py`: the FastAPI app with a lifespan that loads config and runs `init_db`, plus `GET /health`.
+- [x] `app/cli.py`: an argparse CLI with `init-db` and `check-config`. Exit codes: 0 ok, 1 config error, 2 run failure.
+- [x] `data/.gitkeep`
 
 **Migration 1 (Phase 0): `sync_runs`**
 ```sql
@@ -100,27 +100,44 @@ docker compose config -q && docker compose build
 docker compose up -d && curl -fsS http://127.0.0.1:8080/health && docker compose down
 ```
 
+**Verification log (2026-12-06)**
+- [x] `pytest -q tests/test_phase0_foundation.py` gives 31 passed, on Python 3.13 and on 3.12.3.
+- [x] `check-config` passes on the shipped YAML, and an online provider without `allow_external_api` exits 1.
+- [x] `docker compose config -q` is OK, including with `--profile bundled-ollama`, which lists the `ollama` service.
+- [x] The image builds: runtime and test targets.
+  - In the sandbox, `pip` needed the optional `build_ca` BuildKit secret because the sandbox's egress proxy intercepts TLS. A normal host needs nothing extra.
+  - The image has no PEM or `PIP_CERT` left in it, and it runs as `uid=1000(app)`.
+- [x] `docker run --rm --network none dga-test` gives 60 passed, 3 skipped. The skipped tests check repo deploy files that `.dockerignore` keeps out of the image.
+- [x] `docker compose up` brings the container to `healthy`, and `/health` returns 200. The container has a read-only root filesystem, `cap_drop: ALL`, and its port bound to `127.0.0.1` only. The DB is persisted to `./data/pulse_history.db`.
+- [x] An unwritable `./data` gives a clear startup error pointing to `APP_UID`/`APP_GID`.
+
 ---
 
 ## Phase 1: ADO Area Path Discovery & Baseline Capturer
 
 **Files**
-- [ ] `app/clients/ado_client.py`: `AdoClient(org, project, pat, http_client=None, api_version="7.1")`
+- [x] `app/clients/ado_client.py`: `AdoClient(org, project, pat, http_client=None, api_version="7.1")`
   - `list_teams()` calls `GET {org}/_apis/projects/{project}/teams?$top=100&$skip=n` and pages until a page comes back short.
   - `get_team_field_values(team_id)` calls `GET {org}/{project}/{team_id}/_apis/work/teamsettings/teamfieldvalues`.
   - `discover_teams(area_path, include_sub_areas)` matches a team when one of its values equals `area_path`, or, when `include_sub_areas` is on, starts with `area_path + "\"`. The match is case-insensitive.
   - `list_team_members(team_id)` calls `GET {org}/_apis/projects/{project}/teams/{team_id}/members` with paging and skips group identities (`isContainer`).
   - `query_active_ids(area_path, include_sub_areas, closed_states, work_item_types)` sends a `POST .../_apis/wit/wiql` query. It uses `[System.AreaPath] UNDER` or `=`, `NOT IN` closed states and an optional type filter, and escapes `'`.
   - `get_work_items(ids, fields)` sends `POST .../_apis/wit/workitemsbatch` in chunks of 200 with `errorPolicy: omit`. If the request returns a 400 for an unknown field, it retries without `fields` (all fields).
-  - Auth is Basic `:PAT`. Errors raise `AdoAuthError` (401/403) and `AdoApiError`. The PAT is never included in messages.
-- [ ] `app/services/sync_service.py`
+  - Auth is Basic `:PAT`. Errors raise `AdoAuthError` (401/403, or ADO's 203 HTML sign-in page), `AdoApiError` and `AdoConfigurationError` (missing PAT). The PAT is never included in messages.
+  - A read-only guard (`_assert_read_only`) refuses every non-GET call except the WIQL and batch POSTs, and refuses any `capacit*` path.
+  - Retries follow `Retry-After` on 429/503, with backoff on 5xx and transport errors.
+  - `ado.base_url` (default `https://dev.azure.com`) and `ado.api_version` are configurable.
+- [x] `app/services/sync_service.py`
   - `build_roster(team_members, work_items, exclude_emails, role_rules)` merges team members with active assignees and drops excluded emails (exact or glob, case-insensitive). It sets `source` to `team`, `assignee` or `team+assignee`.
   - `infer_role(items, rules)` gives each item a vote from `Microsoft.VSTS.Common.Activity` first, then from the Work Item Type. The majority becomes `Dev`/`QA`; a tie or no signal gives `Member`.
-  - `resolve_target_date(fields, ordered_fields)` returns the first non-empty field as `(date, field_ref)`, or `(None, None)`, which shows as `MISSING`.
-  - `run_ado_sync(cfg, secrets, client, now)` records a `sync_runs` row, then in one transaction deletes today's rows and inserts the new snapshot, and returns a summary. Re-running it the same day gives the same result.
-- [ ] `app/main.py`: adds `POST /api/sync/ado`, `GET /api/roster/latest`, `GET /api/work-items/latest` and the `GET /` dashboard.
-- [ ] `app/templates/dashboard.html`: no build step, inline CSS. It shows the LLM provider/mode badge, the last sync run, discovered teams, the roster (email, name, role, source, active count) and active items with `MISSING` target dates highlighted. A "Sync ADO" button calls `fetch` and then reloads the page.
-- [ ] `app/cli.py`: adds `sync-ado`.
+  - `resolve_target_date(fields, ordered_fields, tz)` returns the first non-empty, parseable field as `(date, field_ref)`, or `(None, None)`, which shows as `MISSING`. The date is taken in `lead.timezone`, because ADO stores date pickers as the UTC instant of the user's local midnight.
+  - `run_ado_sync(cfg, secrets, db_path, client=None, now=None)` records a `sync_runs` row, then in one transaction deletes today's rows, inserts the new snapshot and marks the run `success`, and returns a summary. Re-running it the same day gives the same result.
+    - A per-process lock prevents concurrent syncs.
+    - A failed run is recorded as `failed` and leaves the last good snapshot as the latest.
+    - Items assigned to excluded identities stay in the board audit but never join the roster.
+- [x] `app/main.py`: adds `POST /api/sync/ado` (409 if a sync is already running, 503 if `ADO_PAT` is missing, 502 for ADO errors), `GET /api/roster/latest`, `GET /api/work-items/latest`, `GET /api/sync/runs` and the `GET /` dashboard.
+- [x] `app/templates/dashboard.html`: no build step, inline CSS. It shows the LLM provider/mode badge, the last sync run, discovered teams, the roster (email, name, role, source, active count) and active items with `MISSING` target dates highlighted. A "Sync ADO" button calls `fetch` and then reloads the page.
+- [x] `app/cli.py`: adds `sync-ado`.
 
 **Migration 2 (Phase 1)**
 ```sql
@@ -154,6 +171,15 @@ pytest -q
 docker compose build
 python -m app.cli sync-ado   # against a real org, with ADO_PAT set (manual and optional)
 ```
+
+**Verification log (2026-12-06)**
+- [x] `pytest -q` gives 63 passed (31 for Phase 0 and 32 for Phase 1), on both Python 3.13 and 3.12. `ruff` (E,F,W,I,B,UP,SIM) is clean.
+- [x] End-to-end in the runtime container against a local mock ADO server that serves the test fixtures:
+  - `POST /api/sync/ado` returned 2 teams, 4 roster members, 7 items, 3 `MISSING` target dates and 1 excluded identity.
+  - A second sync the same day was idempotent: 7 item rows and 4 roster rows.
+  - The dashboard shows 3 `MISSING` tags, and the `Asia/Kolkata` time zone resolves on the slim image.
+  - The mock saw only GETs plus the WIQL and batch POSTs.
+- [ ] Sync against a real ADO org with a read-only PAT. This is manual and was not possible from the sandbox.
 
 ---
 

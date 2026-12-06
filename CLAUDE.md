@@ -17,9 +17,17 @@ docker compose --profile bundled-ollama up --build # also runs an Ollama contain
 docker build --target test -t dga-test . && docker run --rm dga-test   # pytest inside the image
 python -m app.cli init-db                          # create/migrate data/pulse_history.db
 python -m app.cli sync-ado                         # one-off ADO sync (Phase 1)
+python -m app.cli check-config                     # validate YAML (exit 1 on any guardrail violation)
 ```
 
 Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml`.
+
+- **`./data` must be writable by the container user.** It runs as uid/gid 1000 by
+  default. If your host user differs, set `APP_UID`/`APP_GID` in `.env`
+  (`id -u` / `id -g`).
+- **Behind a TLS-inspecting proxy, give pip your CA for the build only:**
+  `docker build --secret id=build_ca,src=/path/to/ca.pem .` The CA is used only
+  during the build and never stored in the image.
 
 ## Non-negotiable guardrails (tests enforce these; never weaken them)
 

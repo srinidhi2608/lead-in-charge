@@ -1,0 +1,21 @@
+{
+  "team-checkout": [
+    {"isTeamAdmin": true, "identity": {"displayName": "Alex Alpha", "uniqueName": "dev.alpha@example.com", "id": "id-alpha"}},
+    {"isTeamAdmin": false, "identity": {"displayName": "Blair Bravo", "uniqueName": "qa.bravo@example.com", "id": "id-bravo"}},
+    {"isTeamAdmin": false, "identity": {"displayName": "[Payments Platform]\\Checkout Squad Admins", "uniqueName": "vstfs:///Classification/TeamProject/abc\\Checkout Squad Admins", "id": "id-group", "isContainer": true}},
+    {"isTeamAdmin": false, "identity": {"displayName": "Build Bot", "uniqueName": "build.bot@example.com", "id": "id-bot"}}
+  ],
+  "team-mobile": [
+    {"isTeamAdmin": false, "identity": {"displayName": "Casey Charlie", "uniqueName": "mobile.charlie@example.com", "id": "id-charlie"}},
+    {"isTeamAdmin": false, "identity": {"displayName": "Alex Alpha", "uniqueName": "DEV.ALPHA@EXAMPLE.COM", "id": "id-alpha"}}
+  ],
+  "team-ledger": [
+    {"isTeamAdmin": false, "identity": {"displayName": "Lee Ledger", "uniqueName": "ledger.lee@example.com", "id": "id-lee"}}
+  ],
+  "team-root": [
+    {"isTeamAdmin": false, "identity": {"displayName": "Root Person", "uniqueName": "root.person@example.com", "id": "id-root"}}
+  ],
+  "team-legacy": [
+    {"isTeamAdmin": false, "identity": {"displayName": "Legacy Person", "uniqueName": "legacy.person@example.com", "id": "id-legacy"}}
+  ]
+}

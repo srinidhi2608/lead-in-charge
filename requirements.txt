@@ -1,0 +1,10 @@
+# Runtime dependencies (pinned). Keep this list lean: every external API is called via httpx.
+fastapi==0.165.2
+uvicorn==0.55.0
+jinja2==3.1.6
+httpx==0.29.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+pyyaml==6.0.4
+apscheduler==3.11.3
+tzdata==2026.6

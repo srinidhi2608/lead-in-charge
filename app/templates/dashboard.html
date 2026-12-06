@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Delivery Governance · {{ cfg.ado.project }}</title>
+  <style>
+    :root {
+      --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6676; --border: #dfe3ea;
+      --accent: #2f5bd3; --ok: #1f7a4d; --ok-bg: #e5f4ec; --warn: #9a5b00; --warn-bg: #fff3dc;
+      --bad: #b3261e; --bad-bg: #fde8e6; --chip: #eef1f6;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #12151b; --panel: #1a1e26; --text: #e5e8ee; --muted: #9aa3b2; --border: #2c323d;
+        --accent: #7c9cff; --ok: #6fd3a0; --ok-bg: #173327; --warn: #f2bf62; --warn-bg: #3a2c12;
+        --bad: #ff8a80; --bad-bg: #3d1c1a; --chip: #252a34;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+           background: var(--bg); color: var(--text); }
+    header { padding: 20px 28px 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    header h1 { margin: 0; font-size: 20px; font-weight: 650; }
+    header .scope { color: var(--muted); margin-top: 2px; }
+    main { padding: 20px 28px 40px; max-width: 1400px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .chip { background: var(--chip); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px;
+            font-size: 12.5px; }
+    .chip b { font-weight: 600; }
+    .chip.local { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+    .chip.external { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+    .chip.send { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
+    .toolbar { display: flex; align-items: center; gap: 12px; margin: 4px 0 18px; flex-wrap: wrap; }
+    button { font: inherit; font-weight: 600; padding: 7px 14px; border-radius: 6px; cursor: pointer;
+             border: 1px solid var(--accent); background: var(--accent); color: #fff; }
+    button:disabled { opacity: .55; cursor: progress; }
+    .status { color: var(--muted); }
+    .status.err { color: var(--bad); }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+    .card .label { color: var(--muted); font-size: 12.5px; }
+    .card .value { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .card.alert .value { color: var(--bad); }
+    section { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 18px; }
+    section h2 { font-size: 15px; margin: 0; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    section h2 .count { color: var(--muted); font-weight: 400; }
+    .table-wrap { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+    tr:last-child td { border-bottom: none; }
+    td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr.missing { background: var(--bad-bg); }
+    .missing-tag { color: var(--bad); font-weight: 700; }
+    .muted { color: var(--muted); }
+    .empty { padding: 16px 14px; color: var(--muted); }
+    .warn-box { background: var(--warn-bg); color: var(--warn); border-radius: 6px; padding: 8px 12px; margin-bottom: 14px; }
+    .err-box { background: var(--bad-bg); color: var(--bad); border-radius: 6px; padding: 8px 12px; margin-bottom: 14px; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .role { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 4px; background: var(--chip); }
+    footer { color: var(--muted); font-size: 12px; padding: 0 28px 24px; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Delivery Governance Engine</h1>
+  <div class="scope">
+    {{ cfg.lead.display_name }} · {{ cfg.ado.organization }} / {{ cfg.ado.project }} ·
+    Area <code>{{ cfg.ado.area_path }}</code>{% if cfg.ado.include_sub_areas %} (incl. sub-areas){% endif %}
+  </div>
+  <div class="chips">
+    <span class="chip {{ llm.mode }}" title="LLM used only for Circleback JSON extraction">
+      LLM: <b>{{ llm.provider }}</b> / {{ llm.model }} · {{ 'Local' if llm.mode == 'local' else 'External API' }}
+      {% if llm.mode == 'external' %}· emails {{ 'redacted' if llm.redact_emails else 'NOT redacted' }}{% endif %}
+    </span>
+    <span class="chip {{ 'send' if mode.key == 'leave_send' else '' }}">Mode: <b>{{ mode.label }}</b></span>
+    <span class="chip">Snapshot: <b>{{ snapshot_date or 'none yet' }}</b></span>
+    <span class="chip">Today ({{ cfg.lead.timezone }}): {{ today }}</span>
+  </div>
+</header>
+
+<main>
+  <div class="toolbar">
+    <button type="button" data-action="/api/sync/ado">Sync ADO</button>
+    <span id="action-status" class="status" role="status" aria-live="polite"></span>
+  </div>
+
+  {% if last_run and last_run.status == 'failed' %}
+    <div class="err-box">Last ADO sync failed at {{ last_run.finished_at }}: {{ last_run.error }}</div>
+  {% endif %}
+  {% if last_run and last_run.summary and last_run.summary.warnings %}
+    {% for w in last_run.summary.warnings %}<div class="warn-box">{{ w }}</div>{% endfor %}
+  {% endif %}
+
+  <div class="cards">
+    <div class="card"><div class="label">Discovered teams</div><div class="value">{{ teams|length }}</div></div>
+    <div class="card"><div class="label">Roster members</div><div class="value">{{ roster|length }}</div></div>
+    <div class="card"><div class="label">Active work items</div><div class="value">{{ items|length }}</div></div>
+    <div class="card {{ 'alert' if missing_count else '' }}"><div class="label">Missing target dates</div>
+      <div class="value">{{ missing_count }}</div></div>
+    <div class="card"><div class="label">Unassigned items</div><div class="value">{{ unassigned_count }}</div></div>
+  </div>
+
+  {% if not snapshot_date %}
+    <section><div class="empty">No ADO snapshot yet. Click <b>Sync ADO</b> to discover the roster for this Area Path.</div></section>
+  {% else %}
+  <section>
+    <h2>Discovered roster <span class="count">({{ roster|length }})</span></h2>
+    {% if roster %}
+    <div class="table-wrap"><table>
+      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Source</th><th>Teams</th><th class="num">Active items</th></tr></thead>
+      <tbody>
+      {% for m in roster %}
+        <tr>
+          <td>{{ m.display_name }}</td>
+          <td class="muted">{{ m.email }}</td>
+          <td><span class="role">{{ m.role }}</span></td>
+          <td>{{ m.source }}</td>
+          <td>{{ m.teams|join(', ') if m.teams else '·' }}</td>
+          <td class="num">{{ m.active_item_count }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}<div class="empty">No members discovered.</div>{% endif %}
+  </section>
+
+  <section>
+    <h2>Baseline audit: active work items <span class="count">({{ items|length }}, {{ missing_count }} missing target date)</span></h2>
+    {% if items %}
+    <div class="table-wrap"><table>
+      <thead><tr><th>ID</th><th>Title</th><th>Type</th><th>State</th><th>Assignee</th>
+        <th class="num">Remaining</th><th>Target date</th><th>Last changed (UTC)</th></tr></thead>
+      <tbody>
+      {% for i in items %}
+        <tr class="{{ 'missing' if not i.target_date else '' }}">
+          <td><a href="{{ workitem_url }}{{ i.work_item_id }}" target="_blank" rel="noopener">{{ i.work_item_id }}</a></td>
+          <td>{{ i.title }}</td>
+          <td>{{ i.work_item_type }}</td>
+          <td>{{ i.state }}</td>
+          <td>{{ i.assigned_to_name or '·' }}{% if not i.assigned_to_email %} <span class="muted">(unassigned)</span>{% endif %}</td>
+          <td class="num">{{ '%g'|format(i.remaining_work) if i.remaining_work is not none else '·' }}</td>
+          <td>{% if i.target_date %}{{ i.target_date }} <span class="muted" title="{{ i.target_date_field }}">({{ i.target_date_field.rsplit('.', 1)[-1] }})</span>
+              {% else %}<span class="missing-tag">MISSING</span>{% endif %}</td>
+          <td class="muted">{{ (i.changed_date or '')[:16]|replace('T', ' ') }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}<div class="empty">No active work items under this Area Path.</div>{% endif %}
+  </section>
+
+  <section>
+    <h2>Teams mapped to this Area Path <span class="count">({{ teams|length }})</span></h2>
+    {% if teams %}
+    <div class="table-wrap"><table>
+      <thead><tr><th>Team</th><th>Matched area values</th></tr></thead>
+      <tbody>{% for t in teams %}<tr><td>{{ t.team_name }}</td><td class="muted">{{ t.matched_values|join(', ') }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+    {% else %}<div class="empty">No ADO team settings map to this Area Path; the roster comes from assignees only.</div>{% endif %}
+  </section>
+  {% endif %}
+</main>
+
+<footer>
+  v{{ version }} · Last sync:
+  {% if last_run %}{{ last_run.status }} at {{ last_run.finished_at or last_run.started_at }}{% else %}never{% endif %}
+  · Roster discovered from Azure DevOps (no static roster) · Read-only ADO access
+</footer>
+
+<script>
+  document.querySelectorAll("button[data-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const status = document.getElementById("action-status");
+      btn.disabled = true;
+      status.className = "status";
+      status.textContent = "Running " + btn.textContent.trim() + "…";
+      try {
+        const res = await fetch(btn.dataset.action, { method: "POST", headers: { Accept: "application/json" } });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.detail || ("HTTP " + res.status));
+        status.textContent = "Done. Reloading…";
+        window.location.reload();
+      } catch (err) {
+        status.className = "status err";
+        status.textContent = "Failed: " + err.message;
+        btn.disabled = false;
+      }
+    });
+  });
+</script>
+</body>
+</html>
