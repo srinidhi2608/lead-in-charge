@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -82,6 +82,8 @@ class IngestSummary:
     dropped_item_ids: int = 0
     unmatched_participants: list[str] = field(default_factory=list)
     meetings_without_snapshot: list[str] = field(default_factory=list)
+    meetings_without_content: list[str] = field(default_factory=list)  # no notes, action items or transcript yet
+    meetings_without_members: list[str] = field(default_factory=list)  # nobody in it is on the ADO roster
     alerts: int = 0
     alert_dates: list[str] = field(default_factory=list)
     llm: dict[str, Any] | None = None
@@ -90,6 +92,17 @@ class IngestSummary:
     def count_store(self, status: str) -> None:
         attr = f"meetings_{status}"
         setattr(self, attr, getattr(self, attr) + 1)
+
+    def skipped_reasons(self) -> list[str]:
+        """Counts only (no names): why stored meetings produced no member updates."""
+        reasons = []
+        if self.meetings_without_snapshot:
+            reasons.append(f"{len(self.meetings_without_snapshot)} with no ADO snapshot yet (run Sync ADO)")
+        if self.meetings_without_content:
+            reasons.append(f"{len(self.meetings_without_content)} with no notes or transcript yet")
+        if self.meetings_without_members:
+            reasons.append(f"{len(self.meetings_without_members)} where no participant is on the ADO roster")
+        return reasons
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -255,6 +268,10 @@ def _run(
         kind, summary.meetings_new, summary.meetings_updated, summary.meetings_unchanged,
         summary.members_reconciled, summary.members_failed, summary.members_up_to_date, summary.alerts,
     )
+    skipped = summary.skipped_reasons()
+    if skipped:
+        logger.warning("Circleback meetings not reconciled: %s. The Standups tab lists each meeting and why.",
+                       "; ".join(skipped))
     return summary
 
 
@@ -278,11 +295,9 @@ def _poll(
             summary.meetings_unchanged += 1
             targets.append(meeting_id)
             continue
-        detail: Mapping[str, Any] | None = entry if "notes" in entry else client.get_meeting(meeting_id)
-        if detail is None:
-            summary.meetings_ignored += 1
-            continue
-        payload = {**entry, **detail}
+        # The list already carries notes and attendees; fetch the meeting only when its notes are missing.
+        detail = None if entry.get("notes") else client.get_meeting(meeting_id)
+        payload = {**entry, **(detail or {})}
         if "transcript" not in payload:
             transcript = client.get_transcript(meeting_id)
             if transcript is not None:
@@ -309,20 +324,26 @@ def _reconcile_meeting(
         meeting = db.get_meeting(conn, meeting_id)
         if meeting is None:
             return
-        snapshot = db.snapshot_on_or_before(conn, meeting["meeting_date"])
+        diagnosis = rc.diagnose_meeting(conn, cfg, meeting)
+        snapshot = diagnosis.snapshot_date
         if snapshot is None:
             summary.meetings_without_snapshot.append(meeting_id)
             return
-        roster = db.list_roster(conn, snapshot)
         items = db.list_work_items(conn, snapshot)
         previous = db.reconciliation_state(conn, meeting_id)
 
-    matcher = rc.RosterMatcher(roster, cfg.circleback.fuzzy_match_threshold, cfg.ado.exclude_emails)
-    participants = rc.match_participants(meeting, matcher)
+    participants, matcher = diagnosis.participants, diagnosis.matcher
+    assert matcher is not None
     listed = summary.unmatched_participants
     for label in participants.unmatched:
         if label not in listed and len(listed) < MAX_LISTED_PARTICIPANTS:
             listed.append(label)
+    if diagnosis.reason == rc.NO_CONTENT:
+        summary.meetings_without_content.append(meeting_id)
+        return
+    if diagnosis.reason is not None:
+        summary.meetings_without_members.append(meeting_id)
+        return
     summary.meetings_reconciled += 1
     items_by_owner: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in items:

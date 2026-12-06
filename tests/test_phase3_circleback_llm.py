@@ -186,9 +186,10 @@ def test_poll_stops_once_a_newest_first_page_is_entirely_old(respx_router: respx
     assert result.meetings == [] and result.too_old == 2 and not later.called
 
 
+@pytest.mark.parametrize("prefix", ["", "X-"])  # Circleback documents RateLimit-*; X-RateLimit-* is also read
 @pytest.mark.parametrize("reset, expected_wait", [("1800000007", 7.0), ("5", 5.0), ("1800000007000", 7.0)])
 def test_rate_limit_headers_pause_and_429_is_retried(
-    respx_router: respx.MockRouter, no_sleep: list[float], reset: str, expected_wait: float
+    respx_router: respx.MockRouter, no_sleep: list[float], reset: str, expected_wait: float, prefix: str
 ) -> None:
     calls = {"n": 0}
 
@@ -196,7 +197,7 @@ def test_rate_limit_headers_pause_and_429_is_retried(
         calls["n"] += 1
         if calls["n"] == 1:
             return _page([meeting("m-1", MON)], next_link=f"{CB}/meetings?cursor=2",
-                         headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset})
+                         headers={f"{prefix}RateLimit-Remaining": "0", f"{prefix}RateLimit-Reset": reset})
         if calls["n"] == 2:
             return httpx.Response(429, headers={"Retry-After": "2"})
         return _page([meeting("m-2", MON)])
@@ -227,12 +228,23 @@ def test_circleback_auth_and_configuration_errors(respx_router: respx.MockRouter
 
 
 def test_meeting_detail_and_best_effort_transcript(respx_router: respx.MockRouter) -> None:
-    respx_router.get(f"{CB}/meetings/m%2F1").mock(return_value=httpx.Response(200, json={"meeting": {"id": "m/1"}}))
-    respx_router.get(f"{CB}/meetings/m%2F1/transcript").mock(return_value=httpx.Response(500, text="boom"))
+    # Single-meeting resources are singular: /meeting/{id} and /meeting/{id}/transcript.
+    respx_router.get(f"{CB}/meeting/m%2F1").mock(return_value=httpx.Response(200, json={"meeting": {"id": "m/1"}}))
+    respx_router.get(f"{CB}/meeting/m%2F1/transcript").mock(return_value=httpx.Response(500, text="boom"))
+    respx_router.get(f"{CB}/meeting/old").mock(return_value=httpx.Response(404))
+    plural = respx_router.get(f"{CB}/meetings/old").mock(return_value=httpx.Response(200, json={"id": "old"}))
+    respx_router.get(f"{CB}/meeting/gone").mock(return_value=httpx.Response(404))
     respx_router.get(f"{CB}/meetings/gone").mock(return_value=httpx.Response(404))
+    segments = [{"speaker": "Alex Alpha", "text": "Done", "timestamp": 3}]
+    respx_router.get(f"{CB}/meeting/m-2/transcript").mock(return_value=httpx.Response(200, json=segments))
+    respx_router.get(f"{CB}/meeting/m-3/transcript").mock(return_value=httpx.Response(400, json={"error": "x"}))
+    respx_router.get(f"{CB}/meeting/m-4/transcript").mock(return_value=httpx.Response(404))
     client = CirclebackClient(API_KEY, http_client=httpx.Client(), sleep=lambda _s: None)
     assert client.get_meeting("m/1") == {"id": "m/1"}
+    assert client.get_meeting("old") == {"id": "old"} and plural.call_count == 1  # plural tried once on a 404
     assert client.get_meeting("gone") is None
+    assert client.get_transcript("m-2") == segments
+    assert client.get_transcript("m-3") is None and client.get_transcript("m-4") is None  # no transcript
     assert client.get_transcript("m/1") is None  # notes alone are enough; never fails the poll
 
 
@@ -790,8 +802,8 @@ def test_ingest_api_polls_dedupes_and_renders_the_standups_tab(
     detail = {k: entry[k] for k in ("id", "notes", "actionItems", "attendees")}
     listing = {k: v for k, v in entry.items() if k not in ("notes", "actionItems", "transcript")}
     list_route = respx_router.get(f"{CB}/meetings").mock(return_value=_page([listing]))
-    detail_route = respx_router.get(f"{CB}/meetings/m-live").mock(return_value=httpx.Response(200, json=detail))
-    transcript_route = respx_router.get(f"{CB}/meetings/m-live/transcript").mock(return_value=httpx.Response(
+    detail_route = respx_router.get(f"{CB}/meeting/m-live").mock(return_value=httpx.Response(200, json=detail))
+    transcript_route = respx_router.get(f"{CB}/meeting/m-live/transcript").mock(return_value=httpx.Response(
         200, json={"transcript": [{"speaker": "Blair Bravo", "text": "Blocked on staging"}]}))
     cfg = cfg_cb(config_dict)
     llm = scripted(cfg, {"Alex Alpha": reply([101], ratio=0.3),
@@ -818,6 +830,77 @@ def test_ingest_api_polls_dedupes_and_renders_the_standups_tab(
         assert "Reconciled" in html and "matched by email" in html and "30%" in html
     for request in (c.request for c in list_route.calls):
         assert request.method == "GET"
+
+
+def test_poll_uses_notes_from_the_list_and_keeps_meetings_whose_detail_is_missing(
+    respx_router: respx.MockRouter, db_path: Path, config_dict: dict, secrets: Secrets
+) -> None:
+    now = at(MON, "12:00")
+    with_notes = {k: v for k, v in meeting("m-notes", MON).items() if k != "transcript"}
+    without_notes = {k: v for k, v in meeting("m-bare", MON).items() if k not in ("notes", "transcript")}
+    respx_router.get(f"{CB}/meetings").mock(return_value=_page([with_notes, without_notes]))
+    detail_with_notes = respx_router.get(f"{CB}/meeting/m-notes").mock(return_value=httpx.Response(500))
+    respx_router.get(f"{CB}/meeting/m-bare").mock(return_value=httpx.Response(404))
+    respx_router.get(f"{CB}/meetings/m-bare").mock(return_value=httpx.Response(404))
+    respx_router.get(url__regex=rf"{CB}/meeting/[^/]+/transcript").mock(return_value=httpx.Response(404))
+    cfg = cfg_cb(config_dict)
+    with CirclebackClient(API_KEY, http_client=httpx.Client(), sleep=lambda _s: None) as client:
+        summary = run_circleback_ingest(cfg, secrets, db_path, circleback=client, llm=ScriptedLLM(cfg), now=now)
+    assert summary.status == "success" and summary.meetings_new == 2 and not detail_with_notes.called
+    with db.session(db_path) as conn:
+        assert db.get_meeting(conn, "m-notes")["notes"] == "Standup notes"
+        assert db.get_meeting(conn, "m-bare")["action_items"]  # kept from the list entry
+
+
+def test_meeting_before_the_first_ado_sync_uses_the_earliest_later_snapshot(
+    db_path: Path, config_dict: dict, secrets: Secrets
+) -> None:
+    put_snapshot(db_path, TUE, [wi(101), wi(201, email=BLAIR)])  # first sync is the day after the standup
+    cfg = cfg_cb(config_dict)
+    llm = ScriptedLLM(cfg, {"Alex Alpha": reply([101])})
+    summary = run_circleback_ingest(cfg, secrets, db_path, llm=llm, now=at(TUE, "12:00"),
+                                    payloads=[meeting("m-1", MON)])
+    assert summary.meetings_without_snapshot == [] and summary.members_reconciled == 2
+    rec = recs(db_path)[("m-1", ALEX)]
+    assert (rec["meeting_date"], rec["snapshot_date"]) == (MON, TUE)
+    assert [m["id"] for m in rec["matched_items"]] == [101]
+
+
+def test_meetings_that_produce_no_updates_say_why(
+    team_snapshot: Path, config_dict: dict, secrets: Secrets, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg = cfg_cb(config_dict)
+    llm = ScriptedLLM(cfg)
+    strangers = [{"name": "Guest <b>Person</b>", "email": "guest@partner.example"},
+                 {"name": "Build Bot", "email": "build.bot@example.com"}]  # excluded by *.bot@example.com
+    payloads = [
+        meeting("m-strangers", MON, attendees=strangers),
+        meeting("m-empty", MON, notes="", actionItems=[]),
+        meeting("m-nobody", MON, attendees=[]),
+        meeting("m-ok", MON),
+    ]
+    with caplog.at_level("WARNING", logger="app.services.standup_ingest"):
+        summary = run_circleback_ingest(cfg, secrets, team_snapshot, llm=llm, now=at(MON, "12:00"),
+                                        payloads=payloads)
+    assert summary.meetings_without_members == ["m-strangers", "m-nobody"]
+    assert summary.meetings_without_content == ["m-empty"]
+    assert summary.members_reconciled == 2 and len(llm.prompts) == 2  # only m-ok reached the LLM
+    assert summary.unmatched_participants == ["Guest <b>Person</b>"]
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "2 where no participant is on the ADO roster" in logged and "1 with no notes" in logged
+    assert "Guest" not in logged and "@" not in logged  # counts only: no names or emails in the logs
+
+    with _app(cfg, team_snapshot) as client:
+        html = client.get("/").text
+        meetings = {m["meeting_id"]: m for m in client.get("/api/standups/recent").json()["meetings"]}
+    assert {k: m["state"] for k, m in meetings.items()} == {
+        "m-strangers": "no_roster_match", "m-empty": "no_content", "m-nobody": "no_participants",
+        "m-ok": "reconciled"}
+    assert meetings["m-strangers"]["not_on_roster"] == ["Guest <b>Person</b>"]
+    assert meetings["m-strangers"]["excluded"] == ["Build Bot"]
+    assert 'id="standup-meetings"' in html and "No roster match" in html and "No notes yet" in html
+    assert "Guest &lt;b&gt;Person&lt;/b&gt;" in html and "Guest <b>Person</b>" not in html
+    assert "guest@partner.example" in html  # attendee emails shown to compare with the Team tab
 
 
 def test_ingest_api_errors(

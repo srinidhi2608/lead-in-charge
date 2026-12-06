@@ -385,8 +385,11 @@ field name is isolated in `circleback_client.parse_meeting()`.
 | Webhook payload adds `notes` (Markdown), `actionItems[{id,title}]` and `transcript` | Confirmed |
 | Action-item `assignee` and transcript entry keys (`speaker`, `text`, `timestamp`) | Parsed when present; tolerant of variants |
 | `X-Signature` = bare lowercase hex HMAC-SHA256(signing secret, raw body); no prefix, no timestamp | Confirmed |
-| List response shape (bare array vs `{data: […]}`); the parser accepts `data`, `meetings`, `items`, `results` | Fallbacks |
-| Transcript path `GET /meetings/{id}/transcript` | **Unverified**: best-effort, errors other than 401/403 are ignored |
+| List response is a bare array whose entries already carry `notes` and `attendees` (the parser also accepts `data`, `meetings`, `items`, `results` wrappers) | Confirmed (live run + connector source) |
+| Transcript path is singular, `GET /meeting/{id}/transcript`; 400/404 means "no transcript" | Confirmed (live 404 on the plural path; connector source). Fixed after the first live run |
+| Get one meeting, `GET /meeting/{id}` (singular, like delete) | Likely: `/meetings/{id}` is tried once on a 404, and the list entry is kept if both 404 |
+| Rate-limit headers `RateLimit-Remaining` / `RateLimit-Reset` (no `X-` prefix), `Retry-After` on 429 | Confirmed (connector source); both spellings are read |
+| `GET /meetings` defaults to `ownership=Mine` (meetings the key's owner recorded) | Noted; standups recorded by someone else's Circleback are not listed |
 
 **Implementation notes (beyond the plan above)**
 - `app/services/standup_ingest.py` orchestrates every source (`api_poll`, `webhook`, `file`). A module lock refuses
@@ -438,7 +441,7 @@ standup_reconciliations(id PK, meeting_id FK → circleback_meetings ON DELETE C
                         UNIQUE(meeting_id, member_email))                  -- indexes: member, snapshot_date
 ```
 
-**Tests: `tests/test_phase3_circleback_llm.py`** (50 tests): Link pagination, rate-limit handling, dedup, valid, invalid and missing HMAC, fuzzy matching, (a) the Ollama path, (b) the openai, gemini, anthropic and azure adapters, (c) refusal with `allow_external_api: false` at both config and client level, (d) the outbound body containing `MEMBER_n` and no raw emails, with emails restored in the result, the malformed-JSON retry followed by graceful failure, and both cross-check alerts. Also:
+**Tests: `tests/test_phase3_circleback_llm.py`** (56 tests): Link pagination, rate-limit handling, dedup, valid, invalid and missing HMAC, fuzzy matching, (a) the Ollama path, (b) the openai, gemini, anthropic and azure adapters, (c) refusal with `allow_external_api: false` at both config and client level, (d) the outbound body containing `MEMBER_n` and no raw emails, with emails restored in the result, the malformed-JSON retry followed by graceful failure, and both cross-check alerts. Also:
 - the Circleback client refusing to send the token to a foreign host (via a `Link` header);
 - re-queueing on content change, LLM outage acting as a circuit breaker, and meetings without a snapshot;
 - broken slippage streaks;
@@ -450,9 +453,9 @@ standup_reconciliations(id PK, meeting_id FK → circleback_meetings ON DELETE C
 **Verification:** `pytest -q && docker compose build`
 
 **Verification log (2026-12-06)**
-- [x] `pytest -q` gives 160 passed (110 earlier + 50 for Phase 3) on Python 3.13 and 3.12.3. `ruff`
+- [x] `pytest -q` gives 166 passed (110 earlier + 56 for Phase 3, after the live-run fixes) on Python 3.13 and 3.12.3. `ruff`
   (E,F,W,I,B,UP,SIM) is clean.
-- [x] The image builds (runtime and test targets). `docker run --rm dga-test` gives 157 passed and 3 skipped.
+- [x] The image builds (runtime and test targets). `docker run --rm dga-test` gives 163 passed and 3 skipped.
 - [x] End-to-end with `docker compose up` (schema v4) against the mock ADO server and a mock Ollama `/api/chat`:
   - The ADO sync gives a snapshot with 7 items.
   - Webhook: unsigned → 401, wrong secret → 401, signed → 202 `accepted`/`new`. The background reconciliation
@@ -466,6 +469,15 @@ standup_reconciliations(id PK, meeting_id FK → circleback_meetings ON DELETE C
 - [x] Rendered in Chromium (Playwright) in light and dark. The Standups tab shows the KPIs, the status icons, the
   ratio bars and the limit warning; the member filter narrows to 2 rows and updates `#standups?member=…`; no
   console errors. This run caught a missing `</section>` that hid the tab, which is now covered by a test.
+- [x] First live run against a real Circleback account (`api_poll`): the list and pagination worked, the
+  transcript call 404'd on the plural path, and the stored meeting produced no member updates without saying
+  why. Fixed in a follow-up:
+  - singular `/meeting/{id}` paths, and `RateLimit-*` headers;
+  - every skipped meeting is now explained: `IngestSummary.meetings_without_snapshot / _content / _members`,
+    a warning log with counts only, and a *Meetings* table on the Standups tab (on / not on roster, excluded,
+    attendee emails, notes / action items / transcript, snapshot used);
+  - a meeting held before the very first ADO sync is reconciled against the earliest later snapshot;
+  - a meeting with no notes, action items or transcript yet is not sent to the LLM.
 - [ ] Evaluate against a real Circleback account (manual): a week of standups in `api_poll` mode, then a webhook
   through a tunnel.
 

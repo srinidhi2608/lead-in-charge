@@ -404,6 +404,16 @@ def snapshot_on_or_before(conn: sqlite3.Connection, day: str) -> str | None:
     return row[0] if row and row[0] else None
 
 
+def snapshot_on_or_after(conn: sqlite3.Connection, day: str) -> str | None:
+    """The earliest successful ADO snapshot taken on or after ``day``."""
+    row = conn.execute(
+        "SELECT MIN(snapshot_date) FROM sync_runs WHERE run_type = 'ado_sync' AND status = 'success' "
+        "AND snapshot_date >= ?",
+        (day,),
+    ).fetchone()
+    return row[0] if row and row[0] else None
+
+
 def list_snapshot_dates(conn: sqlite3.Connection) -> list[str]:
     return [
         r[0]

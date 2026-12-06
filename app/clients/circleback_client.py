@@ -3,10 +3,14 @@
 What the code relies on (checked against Circleback's public API reference in Dec 2026; see PLAN.md):
 
 * REST base ``https://circleback.ai/api``, API key sent as ``Authorization: Bearer cb_…``.
-* ``GET /meetings`` returns one page of meetings. The next page is the RFC 8288
-  ``Link: <…>; rel="next"`` URL, followed unmodified (its cursor is opaque).
+* ``GET /meetings`` returns one page of meetings (a bare JSON array that already carries
+  ``notes`` and ``attendees``). The next page is the RFC 8288 ``Link: <…>; rel="next"`` URL,
+  followed unmodified (its cursor is opaque).
+* Single-meeting resources use the singular path: ``GET /meeting/{id}/transcript`` (a 400 or 404
+  means the meeting has no transcript) and ``GET /meeting/{id}``.
 * Rate limits are per Circleback account. ``429`` + ``Retry-After`` is retried by
-  ``request_with_retry``; ``X-RateLimit-Remaining: 0`` pauses until ``X-RateLimit-Reset``.
+  ``request_with_retry``; ``RateLimit-Remaining: 0`` (or the ``X-`` variant) pauses until
+  ``RateLimit-Reset``.
 * Webhook deliveries carry ``X-Signature``: the bare lowercase hex HMAC-SHA256 of the raw request
   body, keyed with the automation's signing secret. No timestamp, no prefix.
 
@@ -336,8 +340,9 @@ class CirclebackClient:
         return parts.scheme.lower(), (parts.netloc or "").lower()
 
     def _note_rate_limit(self, response: httpx.Response) -> None:
-        remaining = response.headers.get("X-RateLimit-Remaining")
-        reset = response.headers.get("X-RateLimit-Reset")
+        headers = response.headers
+        remaining = headers.get("RateLimit-Remaining", headers.get("X-RateLimit-Remaining"))
+        reset = headers.get("RateLimit-Reset", headers.get("X-RateLimit-Reset"))
         if remaining is None or reset is None:
             return
         try:
@@ -441,8 +446,14 @@ class CirclebackClient:
         return result
 
     def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
-        """The full meeting (notes, action items); ``None`` when it is gone or no longer shared."""
-        response = self._get(f"{self.base_url}/meetings/{quote(meeting_id, safe='')}")
+        """The full meeting (notes, action items); ``None`` when it is gone or no longer shared.
+
+        Circleback addresses one meeting as ``/meeting/{id}``; ``/meetings/{id}`` is tried once if that 404s.
+        """
+        quoted = quote(meeting_id, safe="")
+        response = self._get(f"{self.base_url}/meeting/{quoted}")
+        if response.status_code == 404:
+            response = self._get(f"{self.base_url}/meetings/{quoted}")
         if response.status_code == 404:
             return None
         data = self._json(response)
@@ -455,8 +466,9 @@ class CirclebackClient:
     def get_transcript(self, meeting_id: str) -> Any:
         """Best effort: the meeting's transcript, or ``None`` if unavailable (notes alone still work)."""
         try:
-            response = self._get(f"{self.base_url}/meetings/{quote(meeting_id, safe='')}/transcript")
-            if response.status_code == 404:
+            response = self._get(f"{self.base_url}/meeting/{quote(meeting_id, safe='')}/transcript")
+            if response.status_code in (400, 404):
+                logger.info("Circleback has no transcript for meeting %s; using its notes", meeting_id)
                 return None
             return self._json(response)
         except CirclebackAuthError:

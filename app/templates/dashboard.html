@@ -593,9 +593,40 @@
       </div>
       <div class="no-rows" id="standups-table-empty" hidden>No standups match these filters.</div>
       {% else %}
-      <div class="no-rows">No standups reconciled in the last {{ su.window_days }} days.{% if su.enabled %} {% if su.mode == 'api_poll' %}Click <b>Ingest standups</b> to poll Circleback.{% else %}Meetings arrive through the Circleback webhook.{% endif %}{% endif %}</div>
+      <div class="no-rows">No standups reconciled in the last {{ su.window_days }} days.{% if su.meetings %} {{ su.meetings|length }} meeting(s) were stored: <b>Meetings</b> below shows why each one was not reconciled.{% elif su.enabled %} {% if su.mode == 'api_poll' %}Click <b>Ingest standups</b> to poll Circleback.{% else %}Meetings arrive through the Circleback webhook.{% endif %}{% endif %}</div>
       {% endif %}
     </div>
+    {% if su.meetings %}
+    <div class="card flush" id="standup-meetings">
+      <div class="head"><h2>Meetings</h2>
+        <p class="subtitle">Every stored Circleback meeting in the window: who was matched to the ADO roster, what Circleback provided, and why a meeting produced no member updates.</p></div>
+      <div class="table-wrap">
+        <table class="data sortable" id="meetings-table">
+          <thead><tr>{{ sort_th('Meeting') }}{{ sort_th('Status') }}<th>Participants</th><th>From Circleback</th>{{ sort_th('ADO snapshot') }}</tr></thead>
+          <tbody>
+          {% for m in su.meetings %}
+            <tr>
+              <td data-sort="{{ m.meeting_date }} {{ m.meeting_id }}">{{ m.meeting_date }}
+                <div class="field">{% if m.meeting_url %}<a href="{{ m.meeting_url }}" target="_blank" rel="noopener noreferrer">{{ m.meeting_name }}</a>{% else %}{{ m.meeting_name }}{% endif %}</div></td>
+              <td data-sort="{{ m.state }}"><span class="sev st-{{ m.status }}">{{ icon(m.status) }}{{ m.status_label }}</span>
+                {% if m.members_reconciled or m.members_failed %}<div class="field">{{ m.members_reconciled }} reconciled{% if m.members_failed %}, {{ m.members_failed }} failed{% endif %}</div>{% endif %}
+                {% if m.hint %}<div class="note">{{ m.hint }}</div>{% endif %}</td>
+              <td>
+                {% if m.on_roster %}<div class="rep"><span class="muted">On roster:</span> {{ m.on_roster|join(', ') }}</div>{% endif %}
+                {% if m.not_on_roster %}<div class="rep"><span class="muted">Not on roster:</span> {{ m.not_on_roster|join(', ') }}</div>{% endif %}
+                {% if m.excluded %}<div class="rep"><span class="muted">Excluded by <code>exclude_emails</code>:</span> {{ m.excluded|join(', ') }}</div>{% endif %}
+                {% if m.state == 'no_roster_match' and m.attendee_emails %}<div class="field">Attendee emails: {{ m.attendee_emails|join(', ') }}</div>{% endif %}
+                {% if not (m.on_roster or m.not_on_roster or m.excluded) %}<span class="muted">{{ m.attendees }} attendees</span>{% endif %}
+              </td>
+              <td>{{ 'Notes' if m.has_notes else 'No notes' }} · {{ m.action_items }} action item(s) · {% if m.transcript_lines %}{{ m.transcript_lines }} transcript line(s){% else %}no transcript{% endif %}</td>
+              <td data-sort="{{ m.snapshot_date or '' }}">{{ m.snapshot_date or '–' }}{% if m.snapshot_after_meeting %}<div class="field">First ADO sync, after the meeting</div>{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
   </section>
   {% endif %}
 </main>

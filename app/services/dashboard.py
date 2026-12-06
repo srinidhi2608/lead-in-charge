@@ -17,6 +17,7 @@ from typing import Any, Literal
 from app import db
 from app.config import AppConfig
 from app.services import delta_engine as de
+from app.services import reconciler as rc
 from app.services.standup_ingest import RUN_TYPE as INGEST_RUN_TYPE
 from app.services.sync_service import RUN_TYPE as SYNC_RUN_TYPE
 
@@ -28,6 +29,23 @@ ALERT_FILTERS = (("any", "Any alert"), ("none", "No alerts"), (de.ALERT_STALL, "
 # Standup reconciliation status → (status colour role, label); always rendered with an icon.
 RECON_STATUS = {"success": ("good", "Reconciled"), "failed": ("critical", "Failed")}
 STANDUP_WINDOW_DAYS = 14
+# Per-meeting state on the Standups tab → (status colour role, label, what to do about it).
+MEETING_STATE = {
+    "reconciled": ("good", "Reconciled", ""),
+    "failed": ("critical", "Failed", "The LLM extraction failed for at least one member; it is retried on the next "
+                                     "ingestion."),
+    "pending": ("warning", "Pending", "Participants matched the roster; click Ingest standups to reconcile them."),
+    rc.NO_SNAPSHOT: ("warning", "No ADO snapshot", "There is no ADO snapshot yet. Click Sync ADO, then Ingest "
+                                                   "standups."),
+    rc.NO_CONTENT: ("warning", "No notes yet", "Circleback has no notes, action items or transcript for this "
+                                               "meeting yet; it is picked up when they appear."),
+    rc.NO_PARTICIPANTS: ("serious", "No participants", "The meeting lists no attendees and no transcript "
+                                                       "speakers, so nobody can be matched to the board."),
+    rc.NO_ROSTER_MATCH: ("serious", "No roster match", "Nobody in this meeting is on the ADO roster (the ADO team "
+                                                       "members for the area path plus assignees of its active "
+                                                       "items, minus exclude_emails). Compare these names and "
+                                                       "emails with the Team tab."),
+}
 
 SortKey = Literal["id", "title", "type", "state", "assignee", "remaining", "target", "idle", "alerts"]
 SORT_KEYS = {
@@ -340,6 +358,48 @@ def _standup_rows(
     return rows
 
 
+def _meeting_rows(
+    conn: sqlite3.Connection, cfg: AppConfig, meetings: Sequence[Mapping[str, Any]],
+    recs: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """One row per stored meeting: what was matched, what Circleback provided, and why nothing was reconciled."""
+    by_meeting: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for r in recs:
+        by_meeting[r["meeting_id"]].append(r)
+    rosters: dict[str, list[dict[str, Any]]] = {}
+    rows = []
+    for m in meetings:
+        diagnosis = rc.diagnose_meeting(conn, cfg, m, rosters)
+        done = by_meeting.get(m["meeting_id"], [])
+        failed = sum(1 for r in done if r["status"] == "failed")
+        state = ("failed" if failed else "reconciled") if done else (diagnosis.reason or "pending")
+        status, label, hint = MEETING_STATE[state]
+        snapshot = diagnosis.snapshot_date
+        rows.append({
+            "meeting_id": m["meeting_id"],
+            "meeting_date": m["meeting_date"],
+            "meeting_name": m["name"],
+            "meeting_url": m["url"],
+            "state": state,
+            "status": status,
+            "status_label": label,
+            "hint": hint,
+            "members_reconciled": len(done) - failed,
+            "members_failed": failed,
+            "on_roster": sorted((mm.display_name for mm in diagnosis.participants.members.values()), key=str.casefold),
+            "not_on_roster": diagnosis.participants.unmatched,
+            "excluded": diagnosis.participants.excluded,
+            "attendee_emails": [a["email"] for a in m["attendees"] if a.get("email")],
+            "attendees": len(m["attendees"]),
+            "has_notes": bool((m["notes"] or "").strip()),
+            "action_items": len(m["action_items"]),
+            "transcript_lines": len(m["transcript"]),
+            "snapshot_date": snapshot,
+            "snapshot_after_meeting": bool(snapshot and snapshot > m["meeting_date"]),
+        })
+    return rows
+
+
 def standups_view(
     conn: sqlite3.Connection, cfg: AppConfig, *, today: date, snapshot_date: str | None,
     days: int = STANDUP_WINDOW_DAYS,
@@ -350,6 +410,7 @@ def standups_view(
     recs = db.list_reconciliations(conn, since_date=since)
     rows = _standup_rows(conn, recs, cfg, snapshot_date)
     meetings = db.list_meetings(conn, since_date=since)
+    meeting_rows = _meeting_rows(conn, cfg, meetings, recs)
     runs = db.recent_runs(conn, run_type=INGEST_RUN_TYPE, limit=1)
     latest: dict[str, dict[str, Any]] = {}
     for row in rows:  # newest first: keep each member's latest successful standup
@@ -374,6 +435,8 @@ def standups_view(
         "name_filter": cfg.circleback.meeting_name_filter,
         "window_days": window,
         "meeting_count": len(meetings),
+        "meetings": meeting_rows,
+        "unreconciled_meetings": sum(1 for m in meeting_rows if m["state"] not in ("reconciled", "failed")),
         "rows": rows,
         "kpis": kpis,
         "last_run": runs[0] if runs else None,
@@ -391,6 +454,7 @@ def standups_api(conn: sqlite3.Connection, cfg: AppConfig, *, today: date, days:
     return {
         "window_days": view["window_days"],
         "meeting_count": view["meeting_count"],
+        "meetings": view["meetings"],
         "last_run": view["last_run"],
         "count": len(view["rows"]),
         "reconciliations": [{k: v for k, v in r.items() if k not in hidden} for r in view["rows"]],

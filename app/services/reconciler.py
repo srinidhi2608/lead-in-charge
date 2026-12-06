@@ -98,6 +98,7 @@ class RosterMatcher:
 
     def __init__(self, roster: Iterable[Mapping[str, Any]], threshold: float, exclude: Sequence[str] = ()) -> None:
         self.threshold = threshold
+        self.exclude = tuple(exclude)
         self.entries = {
             m["email"].lower(): m["display_name"] for m in roster if not is_excluded(m["email"], exclude)
         }
@@ -108,6 +109,9 @@ class RosterMatcher:
             for key in {_name_key(name), _name_key(_local_part(email))} - {""}:
                 if email not in self._by_name[key]:
                     self._by_name[key].append(email)
+
+    def excluded(self, email: str | None) -> bool:
+        return bool(email) and is_excluded(email.strip().lower(), self.exclude)
 
     def _result(self, email: str, method: str, score: float, label: str) -> MemberMatch:
         return MemberMatch(email, self.entries[email], method, round(score, 3), label)
@@ -150,13 +154,18 @@ class ParticipantMatches:
     members: dict[str, MemberMatch] = field(default_factory=dict)  # email → first match
     speaker_labels: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # email → speaker names
     unmatched: list[str] = field(default_factory=list)
+    excluded: list[str] = field(default_factory=list)  # attendees listed in ado.exclude_emails (e.g. the lead)
 
 
 def match_participants(meeting: Mapping[str, Any], matcher: RosterMatcher) -> ParticipantMatches:
     """Attendees first, then transcript speakers. Records which speaker labels belong to whom."""
     result = ParticipantMatches()
     unmatched: dict[str, None] = {}
+    excluded: dict[str, None] = {}
     for attendee in meeting.get("attendees") or []:
+        if matcher.excluded(attendee.get("email")):
+            excluded.setdefault(attendee.get("name") or attendee["email"])
+            continue
         found = matcher.match(name=attendee.get("name"), email=attendee.get("email"))
         if found:
             result.members.setdefault(found.email, found)
@@ -169,10 +178,67 @@ def match_participants(meeting: Mapping[str, Any], matcher: RosterMatcher) -> Pa
         if found:
             result.members.setdefault(found.email, found)
             result.speaker_labels[found.email].add(speaker)
-        elif normalize_name(speaker) not in {normalize_name(u) for u in unmatched}:
+        elif normalize_name(speaker) not in {normalize_name(u) for u in [*unmatched, *excluded]}:
             unmatched.setdefault(speaker)
     result.unmatched = list(unmatched)
+    result.excluded = list(excluded)
     return result
+
+
+# =========================================================================== why a meeting is (not) reconciled
+
+NO_SNAPSHOT = "no_snapshot"
+NO_CONTENT = "no_content"
+NO_PARTICIPANTS = "no_participants"
+NO_ROSTER_MATCH = "no_roster_match"
+
+
+def snapshot_for_meeting(conn: sqlite3.Connection, meeting_date: str) -> str | None:
+    """The ADO snapshot a standup is checked against.
+
+    Normally the latest snapshot on or before the meeting's date. A meeting held before the very first
+    ADO sync falls back to the earliest snapshot after it, so a new installation can reconcile the
+    standups already in its lookback window. A later snapshot can only hide board movement, never
+    invent it, so the cross-checks stay conservative.
+    """
+    return db.snapshot_on_or_before(conn, meeting_date) or db.snapshot_on_or_after(conn, meeting_date)
+
+
+def has_content(meeting: Mapping[str, Any]) -> bool:
+    """Circleback has produced something to read: notes, action items or a transcript."""
+    return bool((meeting.get("notes") or "").strip() or meeting.get("action_items") or meeting.get("transcript"))
+
+
+@dataclass
+class MeetingDiagnosis:
+    snapshot_date: str | None
+    participants: ParticipantMatches
+    matcher: RosterMatcher | None
+    reason: str | None  # None when the meeting can be reconciled; otherwise one of the NO_* constants
+
+
+def diagnose_meeting(
+    conn: sqlite3.Connection, cfg: AppConfig, meeting: Mapping[str, Any],
+    roster_cache: dict[str, list[dict[str, Any]]] | None = None,
+) -> MeetingDiagnosis:
+    """Which snapshot a meeting maps to, who in it is on the ADO roster, and what (if anything) blocks it."""
+    snapshot = snapshot_for_meeting(conn, meeting["meeting_date"])
+    if snapshot is None:
+        return MeetingDiagnosis(None, ParticipantMatches(), None, NO_SNAPSHOT)
+    cache = roster_cache if roster_cache is not None else {}
+    if snapshot not in cache:
+        cache[snapshot] = db.list_roster(conn, snapshot)
+    matcher = RosterMatcher(cache[snapshot], cfg.circleback.fuzzy_match_threshold, cfg.ado.exclude_emails)
+    participants = match_participants(meeting, matcher)
+    if not has_content(meeting):
+        reason: str | None = NO_CONTENT
+    elif participants.members:
+        reason = None
+    elif participants.unmatched or participants.excluded:
+        reason = NO_ROSTER_MATCH
+    else:
+        reason = NO_PARTICIPANTS
+    return MeetingDiagnosis(snapshot, participants, matcher, reason)
 
 
 # =========================================================================== extraction contract
