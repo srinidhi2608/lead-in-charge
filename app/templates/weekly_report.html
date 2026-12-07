@@ -137,37 +137,37 @@
   </div>
 
   <section class="kpis" aria-label="This week in numbers">
-    <div class="kpi"><div class="label">Worked on</div><div class="value">{{ t.items_worked }}</div><div class="sub">Work items that changed or came up in a standup</div></div>
-    <div class="kpi st-good"><div class="label">{% if t.completed %}{{ icon('good') }}{% endif %}Completed</div><div class="value">{{ t.completed }}</div><div class="sub">Resolved, or closed / moved off the board</div></div>
-    <div class="kpi"><div class="label">Standups</div><div class="value">{{ t.standups }}</div><div class="sub">{% if src.standups_failed %}{{ src.standups_failed }} could not be read{% elif r.sources.circleback_enabled %}With notes extracted{% else %}Circleback is off{% endif %}</div></div>
-    <div class="kpi"><div class="label">Hours logged</div><div class="value">{{ '%g'|format(t.hours_logged) }}h</div><div class="sub">Completed work added in ADO</div></div>
+    <div class="kpi"><div class="label">Work items discussed</div><div class="value">{{ t.items_mentioned }}</div><div class="sub">Mentioned in {{ r.member.name }}'s standups</div></div>
+    <div class="kpi st-good"><div class="label">{% if t.completed %}{{ icon('good') }}{% endif %}Completed this week</div><div class="value">{{ t.completed }}</div><div class="sub">Of those, resolved or closed in ADO</div></div>
+    <div class="kpi"><div class="label">Standups</div><div class="value">{{ t.standups }}</div><div class="sub">{% if src.standups_failed %}{{ src.standups_failed }} could not be read{% elif src.circleback_enabled %}With notes extracted{% else %}Circleback is off{% endif %}</div></div>
+    <div class="kpi"><div class="label">Hours logged</div><div class="value">{{ '%g'|format(t.hours_logged) }}h</div><div class="sub">In ADO, on the items discussed</div></div>
     <div class="kpi"><div class="label">Unplanned work</div><div class="value">{{ t.unplanned }}</div><div class="sub">Reported in standups</div></div>
     <div class="kpi{% if t.blockers %} st-warning{% endif %}"><div class="label">{% if t.blockers %}{{ icon('warning') }}{% endif %}Blockers</div><div class="value">{{ t.blockers }}</div><div class="sub">Raised in standups</div></div>
   </section>
 
-  {% set active = r['items']|rejectattr('status', 'equalto', 'idle')|list %}
   <section class="card">
-    <div class="head"><h2>Work items</h2>
-      <p class="subtitle">Each item the board or the standups connect to {{ r.member.name }} this week, completed work first.</p></div>
-    {% if active %}
+    <div class="head"><h2>Work items discussed in standups</h2>
+      <p class="subtitle">Only the items {{ r.member.name }} talked about, completed first. Other work assigned to them in ADO is not listed.</p></div>
+    {% if r['items'] %}
     <div class="table-wrap"><table class="wide">
-      <thead><tr><th>Work item</th><th>This week</th><th>State</th><th class="num">Remaining</th><th class="num">Logged</th><th>From the standups</th></tr></thead>
+      <thead><tr><th>Work item</th><th>What they reported</th><th>ADO at week end</th><th class="num">Logged in ADO</th></tr></thead>
       <tbody>
-      {% for i in active %}
+      {% for i in r['items'] %}
         <tr>
-          <td><a href="{{ i.url }}" target="_blank" rel="noopener noreferrer">#{{ i.work_item_id }}</a> {{ i.title }}<div class="field">{{ i.work_item_type }}{% if i.target_date %} · target {{ i.target_date }}{% endif %}</div></td>
-          <td>{% if i.status in ('closed', 'resolved') %}<span class="sev st-good">{{ icon('good') }}{{ i.status_label }}</span>{% else %}{{ i.status_label }}{% endif %}
-            {% if i.reassigned_to %}<div class="field">to {{ i.reassigned_to }}</div>{% endif %}</td>
-          <td>{% if i.state_start and i.state_end and i.state_start != i.state_end %}{{ i.state_start }} → {{ i.state_end }}{% elif i.status == 'closed' %}{{ i.state_start or '' }} → off the board{% else %}{{ i.state_end or i.state_start or '–' }}{% endif %}</td>
-          <td class="num">{% if i.status == 'closed' %}–{% elif i.remaining_start != i.remaining_end %}{{ '%g'|format(i.remaining_start) if i.remaining_start is not none else '?' }}h → {{ '%g'|format(i.remaining_end) if i.remaining_end is not none else '?' }}h{% elif i.remaining_end is not none %}{{ '%g'|format(i.remaining_end) }}h{% else %}–{% endif %}</td>
+          <td><a href="{{ i.url }}" target="_blank" rel="noopener noreferrer">#{{ i.work_item_id }}</a> {{ i.title }}{% if i.work_item_type %}<div class="field">{{ i.work_item_type }}</div>{% endif %}</td>
+          <td><ul class="updates">{% for u in i.updates %}<li><span class="muted">{{ day_label(u.date) }}:</span> {{ u.summary or 'Mentioned in the standup' }}</li>{% endfor %}</ul></td>
+          <td>{% if i.completed %}<span class="sev st-good">{{ icon('good') }}{{ i.status_label }}</span>
+                {% if i.status == 'resolved' %}<div class="field">{{ i.state_start }} → {{ i.state_end }}</div>{% endif %}
+              {% elif i.status == 'reassigned' %}{{ i.state_end }}<div class="field">Reassigned to {{ i.reassigned_to }}</div>
+              {% elif i.status == 'not_on_board' %}<span class="muted">{{ i.status_label }}</span>
+              {% else %}{{ i.state_end }}{% endif %}</td>
           <td class="num">{% if i.hours_logged %}{{ '%g'|format(i.hours_logged) }}h{% else %}–{% endif %}</td>
-          <td>{% if i.updates %}<ul class="updates">{% for u in i.updates %}<li><span class="muted">{{ day_label(u.date) }}:</span> {{ u.summary or 'Mentioned in the standup' }}</li>{% endfor %}</ul>{% else %}<span class="muted">–</span>{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>
     </table></div>
     {% else %}
-    <div class="empty">No work item changed on the board or came up in a standup this week.</div>
+    <div class="empty">No work item came up in {{ r.member.name }}'s standups this week.</div>
     {% endif %}
   </section>
 
@@ -182,10 +182,10 @@
 
   <section class="card">
     <div class="head"><h2>Daily activity</h2>
-      <p class="subtitle">One row per activity, oldest first. This is exactly what <b>Copy rows for Excel</b> and the CSV contain.</p></div>
+      <p class="subtitle">One row per standup line, oldest first. This is exactly what <b>Copy rows for Excel</b> and the CSV contain.</p></div>
     {% if r.rows %}
     <div class="table-wrap"><table class="wide">
-      <thead><tr><th>Date</th><th>Work item</th><th>Activity</th><th>Category</th><th>Source</th><th class="num">Hours</th><th>Status at week end</th></tr></thead>
+      <thead><tr><th>Date</th><th>Work item</th><th>Update</th><th>Category</th><th>ADO state at week end</th></tr></thead>
       <tbody>
       {% for row in r.rows %}
         <tr>
@@ -193,43 +193,22 @@
           <td>{% if row.work_item_id %}#{{ row.work_item_id }} {{ row.title }}{% else %}<span class="muted">–</span>{% endif %}</td>
           <td>{{ row.activity }}</td>
           <td>{{ row.category }}</td>
-          <td>{{ row.source }}</td>
-          <td class="num">{% if row.hours %}{{ '%g'|format(row.hours) }}h{% endif %}</td>
           <td>{{ row.status }}</td>
         </tr>
       {% endfor %}
       </tbody>
     </table></div>
     {% else %}
-    <div class="empty">Nothing was recorded for this week.</div>
+    <div class="empty">No standup updates were recorded for {{ r.member.name }} this week.</div>
     {% endif %}
   </section>
-
-  {% set idle = r['items']|selectattr('status', 'equalto', 'idle')|list %}
-  {% if idle %}
-  <section class="card">
-    <div class="head"><h2>Still open, no progress recorded this week</h2>
-      <p class="subtitle">Assigned to {{ r.member.name }} at the end of the week, with no state or effort change on the board and no standup mention. Worth asking about.</p></div>
-    <div class="table-wrap"><table>
-      <thead><tr><th>Work item</th><th>State</th><th class="num">Remaining</th><th>Target date</th></tr></thead>
-      <tbody>
-      {% for i in idle %}
-        <tr><td><a href="{{ i.url }}" target="_blank" rel="noopener noreferrer">#{{ i.work_item_id }}</a> {{ i.title }}<div class="field">{{ i.work_item_type }}</div></td>
-          <td>{{ i.state_end or '–' }}</td>
-          <td class="num">{% if i.remaining_end is not none %}{{ '%g'|format(i.remaining_end) }}h{% else %}–{% endif %}</td>
-          <td>{{ i.target_date or 'Not set' }}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table></div>
-  </section>
-  {% endif %}
 
   <section class="card">
     <div class="head"><h2>How this was built</h2></div>
     <div class="body">
       <ul class="plain">
         {% for n in r.notes %}<li>{{ n }}</li>{% endfor %}
-        <li>ADO snapshots used: {% if src.baseline_snapshot %}{{ src.baseline_snapshot }} (before the week), {% endif %}{{ src.snapshots|join(', ') if src.snapshots else 'none this week' }}.</li>
+        <li>Standups used: {% if src.standup_dates %}{% for d in src.standup_dates %}{{ day_label(d) }}{% if not loop.last %}, {% endif %}{% endfor %}{% else %}none{% endif %}.</li>
         <li>Generated {{ generated }} ({{ cfg.lead.timezone }}).</li>
       </ul>
     </div>
@@ -239,7 +218,7 @@
   <textarea id="copy-text" class="copy-source" readonly tabindex="-1" aria-hidden="true">{{ text }}</textarea>
 </main>
 
-<footer>v{{ version }} · Built from stored Azure DevOps snapshots and standup notes; no LLM call and no email is sent from this page.</footer>
+<footer>v{{ version }} · Built from stored standup notes, with work item states from the stored ADO snapshots; no LLM call and no email is sent from this page.</footer>
 
 <script>
   (() => {

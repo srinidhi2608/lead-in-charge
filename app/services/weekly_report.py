@@ -1,12 +1,14 @@
-"""Weekly member summaries: what one person did in one week, built from data already stored.
+"""Weekly member summaries: what one person reported in the week's standups, built from data already stored.
 
-The only inputs are the daily ADO snapshots of the week (plus the last one before it, as the baseline) and
-the standup extractions the reconciler stored for that member. Nothing calls the LLM or the network, so the
-same database always gives the same report and any past week can be regenerated. The report is a draft
-for the member to check before it goes into a team activity tracker: it says so in every format.
+The report starts from the standup extractions the reconciler stored for that member (Circleback notes, turned
+into JSON by the LLM when the meeting was ingested): the work items they talked about, unplanned work, blockers,
+and the action items assigned to them. Only those work items appear. Work assigned to the member that they did
+not mention is left out on purpose: this is their account of the week, not the board's.
 
-Board changes are dated by the daily sync that first saw them. Items that disappear from the active board
-were closed or moved out of the area; snapshots cannot tell those apart, and the report says that too.
+For each mentioned item the daily ADO snapshots add context: the state at the end of the week (resolved, open,
+reassigned or off the board) and the hours logged on it. Nothing calls the LLM or the network, so the same
+database always gives the same report and any past week can be regenerated. The report is a draft for the member
+to check before it goes into a team activity tracker, and it says so in every format.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 from typing import Any
 
 from app import db
@@ -28,31 +31,25 @@ from app.services.sync_service import is_excluded
 OVERVIEW_WEEKS = 4
 MAX_PICKER_WEEKS = 26
 
-# Item status for the week, from the member's point of view.
-CLOSED, RESOLVED, PROGRESSED, REPORTED, REASSIGNED, IDLE = (
-    "closed", "resolved", "progressed", "reported", "reassigned", "idle")
+# Where a mentioned work item stood on the ADO board at the end of the week.
+RESOLVED, CLOSED, OPEN, REASSIGNED, NOT_ON_BOARD = "resolved", "closed", "open", "reassigned", "not_on_board"
 STATUS_LABELS = {
-    CLOSED: "Closed or moved out",
-    RESOLVED: "Resolved",
-    PROGRESSED: "In progress",
-    REPORTED: "Reported in standups",
+    RESOLVED: "Resolved this week",
+    CLOSED: "Closed or moved off the board",
+    OPEN: "Open",
     REASSIGNED: "Reassigned",
-    IDLE: "No progress recorded",
+    NOT_ON_BOARD: "Not in the ADO snapshots",
 }
-COMPLETED_STATUSES = (CLOSED, RESOLVED)
-WORKED_STATUSES = (CLOSED, RESOLVED, PROGRESSED, REPORTED)
+COMPLETED_STATUSES = (RESOLVED, CLOSED)
 
-# Activity rows (one per line in the activity tracker).
-CAT_STANDUP, CAT_BOARD, CAT_UNPLANNED, CAT_BLOCKER, CAT_FOLLOW_UP = (
-    "Standup update", "Board update", "Unplanned work", "Blocker", "Follow-up")
-_CATEGORY_ORDER = {CAT_BOARD: 0, CAT_STANDUP: 1, CAT_UNPLANNED: 2, CAT_BLOCKER: 3, CAT_FOLLOW_UP: 4}
-SOURCE_ADO, SOURCE_STANDUP = "Azure DevOps", "Standup notes"
-ROW_COLUMNS = ("Date", "Day", "Member", "Work item", "Title", "Activity", "Category", "Source", "Hours logged (ADO)",
-               "Status at week end")
+# Activity rows (one per line in the activity tracker), all from the member's standups.
+CAT_UPDATE, CAT_UNPLANNED, CAT_BLOCKER, CAT_FOLLOW_UP = "Work item update", "Unplanned work", "Blocker", "Follow-up"
+_CATEGORY_ORDER = {CAT_UPDATE: 0, CAT_UNPLANNED: 1, CAT_BLOCKER: 2, CAT_FOLLOW_UP: 3}
+ROW_COLUMNS = ("Date", "Day", "Member", "Work item", "Title", "Update", "Category", "ADO state at week end")
 
-DISCLAIMER = ("Generated automatically from Azure DevOps and standup notes, without human review. "
-              "Please check it and correct anything that is missing or wrong before using it.")
-LEFT_BOARD = "No longer on the active board (closed, or moved out of the area)"
+DISCLAIMER = ("Generated automatically from standup notes, with work item states from Azure DevOps, without human "
+              "review. Please check it and correct anything that is missing or wrong before using it.")
+MENTIONED = "Mentioned in the standup"
 
 
 class UnknownMemberError(LookupError):
@@ -176,13 +173,15 @@ def load_week(conn: Any, cfg: AppConfig, week: Week, today: date) -> WeekData:
     snapshots = [d for d in db.list_snapshot_dates(conn) if start <= d <= end]
     baseline = db.snapshot_on_or_before(conn, (week.start - timedelta(days=1)).isoformat())
     dates = ([baseline] if baseline else []) + snapshots
-    by_item = {wid: {r["snapshot_date"]: r for r in rows} for wid, rows in db.work_item_rows(conn, dates).items()}
     recs = db.list_reconciliations(conn, since_date=start, until_date=end)
-    matched = {m["id"] for r in recs for m in r["matched_items"]}
+    mentioned = {m["id"] for r in recs if r["status"] == "success" for m in r["matched_items"]}
+    # Board rows only for items someone talked about: nothing else can appear in a report.
+    by_item = {wid: {r["snapshot_date"]: r for r in rows}
+               for wid, rows in db.work_item_rows(conn, dates).items() if wid in mentioned}
     meetings = [m for m in db.list_meetings(conn, since_date=start) if m["meeting_date"] <= end]
     return WeekData(
         week=week, today=today, baseline=baseline, snapshots=snapshots, rows=by_item,
-        titles=db.latest_item_titles(conn, sorted(matched | set(by_item))), recs=recs, meetings=meetings,
+        titles=db.latest_item_titles(conn, sorted(mentioned)), recs=recs, meetings=meetings,
         people=db.member_directory(conn), circleback_enabled=cfg.circleback.enabled,
     )
 
@@ -208,10 +207,6 @@ def list_members(conn: Any, cfg: AppConfig) -> list[dict[str, Any]]:
 # =========================================================================== per-member analysis
 
 
-def _hours(value: float | None) -> str:
-    return "?" if value is None else f"{value:g}h"
-
-
 def _num(value: Any) -> float | None:
     return float(value) if isinstance(value, int | float) else None
 
@@ -221,108 +216,70 @@ class _Item:
     work_item_id: int
     title: str
     work_item_type: str
-    status: str = IDLE
+    status: str = NOT_ON_BOARD
     state_start: str | None = None
     state_end: str | None = None
-    remaining_start: float | None = None
-    remaining_end: float | None = None
     hours_logged: float = 0.0
-    target_date: str | None = None
     reassigned_to: str | None = None
-    owned_at_end: bool = False
-    board_changed: bool = False
-    events: list[dict[str, Any]] = field(default_factory=list)  # {date, text, hours}
     updates: list[dict[str, Any]] = field(default_factory=list)  # {date, summary, meeting}
 
     @property
     def end_label(self) -> str:
+        """The ADO state at the end of the week, in words (the last column of an activity row)."""
         if self.status == CLOSED:
             return STATUS_LABELS[CLOSED]
         if self.status == REASSIGNED:
             return f"Reassigned to {self.reassigned_to}"
+        if self.status == NOT_ON_BOARD:
+            return STATUS_LABELS[NOT_ON_BOARD]
         return self.state_end or ""
+
+    @property
+    def first_mentioned(self) -> str:
+        return min((u["date"] for u in self.updates), default="")
 
     def to_dict(self, url: str) -> dict[str, Any]:
         return {
             "work_item_id": self.work_item_id, "title": self.title, "work_item_type": self.work_item_type,
             "url": url, "status": self.status, "status_label": STATUS_LABELS[self.status],
-            "end_label": self.end_label, "state_start": self.state_start, "state_end": self.state_end,
-            "remaining_start": self.remaining_start, "remaining_end": self.remaining_end,
-            "hours_logged": self.hours_logged or None, "target_date": self.target_date,
-            "reassigned_to": self.reassigned_to, "events": self.events, "updates": self.updates,
+            "completed": self.status in COMPLETED_STATUSES, "end_label": self.end_label,
+            "state_start": self.state_start, "state_end": self.state_end, "hours_logged": self.hours_logged or None,
+            "reassigned_to": self.reassigned_to, "updates": self.updates,
         }
 
 
-def _changes(prev: Mapping[str, Any], cur: Mapping[str, Any]) -> tuple[list[str], float]:
-    """Plain-language state and effort changes between two snapshot rows, plus hours newly logged."""
-    parts: list[str] = []
-    if prev["state"] != cur["state"]:
-        parts.append(f"State {prev['state']} → {cur['state']}")
-    rem_a, rem_b = _num(prev["remaining_work"]), _num(cur["remaining_work"])
-    if rem_a != rem_b:
-        parts.append(f"Remaining work {_hours(rem_a)} → {_hours(rem_b)}")
-    done_a, done_b = _num(prev["completed_work"]), _num(cur["completed_work"])
-    logged = 0.0
-    if done_a != done_b:
-        if done_b is not None and done_b > (done_a or 0.0):
-            logged = done_b - (done_a or 0.0)
-        parts.append(f"Completed work {_hours(done_a)} → {_hours(done_b)}")
-    return parts, logged
+def _board_context(data: WeekData, cfg: AppConfig, email: str, item: _Item) -> None:
+    """Fill in the item's ADO state at the start and end of the week, and the hours logged while it was theirs."""
+    rows = data.rows.get(item.work_item_id, {})
+    seq = [rows.get(d) for d in data.dates]
+    present = [r for r in seq if r]
+    if not present:
+        return  # stays NOT_ON_BOARD
 
+    def owned(row: Mapping[str, Any] | None) -> bool:
+        return bool(row) and (row["assigned_to_email"] or "").lower() == email
 
-def _analyse_item(data: WeekData, cfg: AppConfig, email: str, wid: int) -> _Item:
-    rows = data.rows.get(wid, {})
-    meta = data.titles.get(wid, {})
-    latest = rows[max(rows)] if rows else meta
-    item = _Item(wid, latest.get("title") or f"Work item {wid}", latest.get("work_item_type") or "")
-    seq = [(d, rows.get(d)) for d in data.dates]
-    owned_rows = [r for _, r in seq if r and (r["assigned_to_email"] or "").lower() == email]
-    first = owned_rows[0] if owned_rows else next((r for _, r in seq if r), None)
-    if first:
-        item.state_start, item.remaining_start = first["state"], _num(first["remaining_work"])
-    left = False
-    for (_, prev), (day, cur) in zip(seq, seq[1:], strict=False):
-        owned_prev = bool(prev) and (prev["assigned_to_email"] or "").lower() == email
-        owned_cur = bool(cur) and (cur["assigned_to_email"] or "").lower() == email
-        if not (owned_prev or owned_cur):
-            continue
-        texts: list[str] = []
-        logged = 0.0
-        if prev is None:
-            texts.append(f"New on the board: {cur['state']}")
-            left = False
-        elif cur is None:
-            texts.append(LEFT_BOARD)
-            left = True
-        else:
-            if owned_cur and not owned_prev:
-                texts.append(f"Assigned from {data.name(prev['assigned_to_email'])}")
-            elif owned_prev and not owned_cur:
-                texts.append(f"Reassigned to {data.name(cur['assigned_to_email'])}")
-            changes, logged = _changes(prev, cur)
-            texts += changes
-            if changes:
-                item.board_changed = True
-        if texts:
-            item.events.append({"date": day, "text": "; ".join(texts), "hours": logged or None})
-            item.hours_logged += logged
-    end_row = rows.get(data.snapshots[-1]) if data.snapshots else (rows.get(data.baseline) if data.baseline else None)
-    if end_row:
-        item.state_end, item.remaining_end = end_row["state"], _num(end_row["remaining_work"])
-        item.target_date = end_row["target_date"]
-        item.owned_at_end = (end_row["assigned_to_email"] or "").lower() == email
-        if not item.owned_at_end and owned_rows:
-            item.reassigned_to = data.name(end_row["assigned_to_email"])
-    if left and end_row is None:
-        item.status = CLOSED
-    elif item.reassigned_to:
-        item.status = REASSIGNED
-    elif (item.owned_at_end and item.board_changed and item.state_start != item.state_end
-          and de.state_category(item.state_end or "", cfg.ado) == de.CAT_CLOSING):
+    latest = present[-1]
+    item.title = latest["title"] or item.title
+    item.work_item_type = latest["work_item_type"] or item.work_item_type
+    item.state_start = present[0]["state"]
+    for prev, cur in pairwise(seq):
+        if prev and cur and (owned(prev) or owned(cur)):
+            done_a, done_b = _num(prev["completed_work"]), _num(cur["completed_work"])
+            if done_b is not None and done_b > (done_a or 0.0):
+                item.hours_logged += done_b - (done_a or 0.0)
+    end_row = rows.get(data.snapshots[-1]) if data.snapshots else rows.get(data.baseline or "")
+    if end_row is None:
+        item.status = CLOSED  # it was on the board earlier in the week and is gone by the last sync
+        return
+    item.state_end = end_row["state"]
+    if not owned(end_row) and any(owned(r) for r in present):
+        item.status, item.reassigned_to = REASSIGNED, data.name(end_row["assigned_to_email"])
+    elif (de.state_category(item.state_end or "", cfg.ado) == de.CAT_CLOSING
+          and de.state_category(item.state_start or "", cfg.ado) != de.CAT_CLOSING):
         item.status = RESOLVED
-    elif item.board_changed:
-        item.status = PROGRESSED
-    return item
+    else:
+        item.status = OPEN
 
 
 def _dedupe(entries: Iterable[tuple[str, str]]) -> list[dict[str, Any]]:
@@ -357,44 +314,45 @@ def summarise_member(data: WeekData, cfg: AppConfig, email: str, *, now: datetim
     """The weekly report of one member, as a JSON-ready dict (see :func:`render_text` / :func:`render_csv`)."""
     email = email.lower()
     member_recs = [r for r in data.recs if r["member_email"].lower() == email]
-    ok_recs = [r for r in member_recs if r["status"] == "success"]
-    wids = {wid for wid, rows in data.rows.items()
-            if any((r["assigned_to_email"] or "").lower() == email for r in rows.values())}
-    wids |= {m["id"] for r in ok_recs for m in r["matched_items"]}
-    items = {wid: _analyse_item(data, cfg, email, wid) for wid in sorted(wids)}
+    ok_recs = sorted((r for r in member_recs if r["status"] == "success"),
+                     key=lambda r: (r["meeting_date"], r.get("meeting_started_at") or "", r["meeting_id"]))
+    items: dict[int, _Item] = {}
     for rec in ok_recs:
         for m in rec["matched_items"]:
-            items[m["id"]].updates.append({"date": rec["meeting_date"], "summary": (m.get("summary") or "").strip(),
+            wid = int(m["id"])
+            if wid not in items:
+                meta = data.titles.get(wid, {})
+                items[wid] = _Item(wid, meta.get("title") or f"Work item {wid}", meta.get("work_item_type") or "")
+            summary = " ".join(str(m.get("summary") or "").split())
+            seen = {(u["date"], u["summary"].casefold()) for u in items[wid].updates}
+            if (rec["meeting_date"], summary.casefold()) not in seen:
+                items[wid].updates.append({"date": rec["meeting_date"], "summary": summary,
                                            "meeting": rec["meeting_name"]})
     for item in items.values():
-        if item.status == IDLE and item.updates:
-            item.status = REPORTED
+        _board_context(data, cfg, email, item)
     unplanned = _dedupe((r["meeting_date"], t) for r in ok_recs for t in r["unplanned_work"])
     blockers = _dedupe((r["meeting_date"], t) for r in ok_recs for t in r["blockers"])
     follow_ups = _dedupe(_follow_ups(data, cfg, email))
     base_url = de.workitem_base_url(cfg)
     person = data.people.get(email, {})
     name = data.name(email)
-
-    worked = [i for i in items.values() if i.status in WORKED_STATUSES or (i.status == REASSIGNED and (
-        i.board_changed or i.updates))]
-    rows = _activity_rows(name, items, unplanned, blockers, follow_ups)
-    report = {
+    ordered = _ordered(items.values())
+    return {
         "member": {"email": email, "name": name, "role": person.get("role") or "Member"},
         "week": data.week.to_dict(),
         "generated_at": (now or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="seconds"),
         "disclaimer": DISCLAIMER,
         "sources": {
-            "baseline_snapshot": data.baseline,
-            "snapshots": data.snapshots,
             "standups": len({r["meeting_id"] for r in member_recs}),
-            "standups_failed": sum(1 for r in member_recs if r["status"] != "success"),
+            "standups_failed": len({r["meeting_id"] for r in member_recs if r["status"] != "success"}),
+            "standup_dates": sorted({r["meeting_date"] for r in ok_recs}),
             "circleback_enabled": data.circleback_enabled,
             "week_in_progress": data.in_progress,
-            "data_until": (data.snapshots[-1] if data.snapshots else data.baseline),
+            "baseline_snapshot": data.baseline,
+            "snapshots": data.snapshots,
         },
         "totals": {
-            "items_worked": len(worked),
+            "items_mentioned": len(items),
             "completed": sum(1 for i in items.values() if i.status in COMPLETED_STATUSES),
             "standups": len({r["meeting_id"] for r in ok_recs}),
             "hours_logged": round(sum(i.hours_logged for i in items.values()), 2),
@@ -402,63 +360,61 @@ def summarise_member(data: WeekData, cfg: AppConfig, email: str, *, now: datetim
             "blockers": len(blockers),
             "follow_ups": len(follow_ups),
         },
-        "items": [i.to_dict(f"{base_url}{i.work_item_id}") for i in _ordered(items.values())],
+        "items": [i.to_dict(f"{base_url}{i.work_item_id}") for i in ordered],
         "unplanned": unplanned,
         "blockers": blockers,
         "follow_ups": follow_ups,
-        "rows": rows,
-        "notes": _notes(data, member_recs),
+        "rows": _activity_rows(name, ordered, unplanned, blockers, follow_ups),
+        "notes": _notes(data, name, member_recs, has_items=bool(items)),
     }
-    return report
 
 
 def _ordered(items: Iterable[_Item]) -> list[_Item]:
-    rank = {CLOSED: 0, RESOLVED: 1, PROGRESSED: 2, REPORTED: 3, REASSIGNED: 4, IDLE: 5}
-    return sorted(items, key=lambda i: (rank[i.status], i.work_item_id))
+    """Completed items first, then the rest; each group in the order they were first mentioned."""
+    return sorted(items, key=lambda i: (i.status not in COMPLETED_STATUSES, i.first_mentioned, i.work_item_id))
 
 
-def _activity_rows(name: str, items: Mapping[int, _Item], unplanned: Sequence[Mapping[str, Any]],
+def _activity_rows(name: str, items: Sequence[_Item], unplanned: Sequence[Mapping[str, Any]],
                    blockers: Sequence[Mapping[str, Any]], follow_ups: Sequence[Mapping[str, Any]]) -> list[dict]:
     rows: list[dict[str, Any]] = []
 
-    def add(day: str, item: _Item | None, activity: str, category: str, source: str, hours: float | None = None):
+    def add(day: str, item: _Item | None, activity: str, category: str) -> None:
         rows.append({
             "date": day, "day": date.fromisoformat(day).strftime("%a"), "member": name,
             "work_item_id": item.work_item_id if item else None, "title": item.title if item else "",
-            "activity": activity, "category": category, "source": source, "hours": hours,
-            "status": item.end_label if item else "",
+            "activity": activity, "category": category, "status": item.end_label if item else "",
         })
 
-    for item in items.values():
-        for event in item.events:
-            add(event["date"], item, event["text"], CAT_BOARD, SOURCE_ADO, event["hours"])
+    for item in items:
         for update in item.updates:
-            add(update["date"], item, update["summary"] or "Mentioned in the standup", CAT_STANDUP, SOURCE_STANDUP)
+            add(update["date"], item, update["summary"] or MENTIONED, CAT_UPDATE)
     for category, entries in ((CAT_UNPLANNED, unplanned), (CAT_BLOCKER, blockers), (CAT_FOLLOW_UP, follow_ups)):
         for entry in entries:
             for day in entry["dates"]:
-                add(day, None, entry["text"], category, SOURCE_STANDUP)
+                add(day, None, entry["text"], category)
     rows.sort(key=lambda r: (r["date"], _CATEGORY_ORDER[r["category"]], r["work_item_id"] or 0))
     return rows
 
 
-def _notes(data: WeekData, member_recs: Sequence[Mapping[str, Any]]) -> list[str]:
+def _notes(data: WeekData, name: str, member_recs: Sequence[Mapping[str, Any]], *, has_items: bool) -> list[str]:
     notes = []
-    if data.in_progress:
-        until = data.snapshots[-1] if data.snapshots else None
-        notes.append(f"This week is still in progress: board data up to {until}." if until
-                     else "This week is still in progress and has no ADO sync yet.")
-    elif not data.snapshots:
-        notes.append("No ADO sync ran this week, so board changes are unknown.")
-    if data.snapshots and not data.baseline:
-        notes.append(f"There is no sync before this week, so changes before {data.snapshots[0]} are not visible.")
     if not data.circleback_enabled and not member_recs:
-        notes.append("Circleback is off, so this report uses Azure DevOps only.")
-    failed = sum(1 for r in member_recs if r["status"] != "success")
+        notes.append("Circleback is off. Weekly summaries are built from standup notes, so there is nothing to "
+                     "show until standups are ingested.")
+    elif not member_recs:
+        notes.append(f"No standup notes were stored for {name} this week.")
+    failed = len({r["meeting_id"] for r in member_recs if r["status"] != "success"})
     if failed:
         notes.append(f"{failed} standup(s) could not be read by the LLM and are missing here.")
-    notes.append("Board changes are dated by the daily ADO sync that first saw them. Standup lines are the "
-                 "LLM's summary of what was said, not a transcript.")
+    if data.in_progress:
+        notes.append("This week is still in progress.")
+    notes.append(f"Only work items {name} talked about in standups are listed; other work assigned to them in "
+                 "Azure DevOps is left out.")
+    if has_items:
+        until = data.snapshots[-1] if data.snapshots else data.baseline
+        notes.append(f"ADO states and hours are from the daily ADO sync (latest used: {until})." if until
+                     else "No ADO sync is stored for this week, so ADO states are unknown.")
+    notes.append("Standup lines are the LLM's summary of what was said, not a transcript.")
     return notes
 
 
@@ -472,7 +428,7 @@ def build_weekly_report(conn: Any, cfg: AppConfig, member: str, week: Week, *, t
 
 
 def team_overview(conn: Any, cfg: AppConfig, *, today: date, weeks: int = OVERVIEW_WEEKS) -> dict[str, Any]:
-    """Per member and week: items worked, completed, standups and blockers (oldest week first)."""
+    """Per member and week: items mentioned in standups, completed, standups and blockers (oldest week first)."""
     span = list(reversed(available_weeks(conn, today, limit=weeks)))
     members = list_members(conn, cfg)
     loaded = [load_week(conn, cfg, w, today) for w in span]
@@ -482,7 +438,7 @@ def team_overview(conn: Any, cfg: AppConfig, *, today: date, weeks: int = OVERVI
         for data in loaded:
             totals = summarise_member(data, cfg, person["email"])["totals"]
             cells.append({"week": data.week.iso, **totals,
-                          "empty": not (totals["items_worked"] or totals["standups"] or totals["unplanned"])})
+                          "empty": not (totals["standups"] or totals["items_mentioned"] or totals["follow_ups"])})
         if person["current"] or any(not c["empty"] for c in cells):
             rows.append({**person, "cells": cells})
     return {"weeks": [w.to_dict() for w in span], "members": rows}
@@ -508,7 +464,7 @@ def table_rows(report: Mapping[str, Any]) -> list[list[Any]]:
     for r in report["rows"]:
         out.append([excel_safe(v) for v in (
             r["date"], r["day"], r["member"], f"#{r['work_item_id']}" if r["work_item_id"] else "", r["title"],
-            r["activity"], r["category"], r["source"], r["hours"], r["status"])])
+            r["activity"], r["category"], r["status"])])
     return out
 
 
@@ -525,23 +481,21 @@ def render_tsv(report: Mapping[str, Any]) -> str:
 
 
 def _item_line(item: Mapping[str, Any]) -> str:
-    bits = []
-    if item["state_start"] and item["state_end"] and item["state_start"] != item["state_end"]:
-        bits.append(f"{item['state_start']} → {item['state_end']}")
-    elif item["status"] == CLOSED:
-        bits.append("closed or moved out of the area")
-    elif item["state_end"]:
-        bits.append(item["state_end"])
-    if item["remaining_start"] != item["remaining_end"] and item["status"] != CLOSED:
-        bits.append(f"remaining {_hours(item['remaining_start'])} → {_hours(item['remaining_end'])}")
+    status = item["status"]
+    if status == RESOLVED:
+        board = f"{item['state_start']} → {item['state_end']} this week"
+    elif status == CLOSED:
+        board = "closed or moved off the board this week"
+    elif status == REASSIGNED:
+        board = f"{item['state_end']}, reassigned to {item['reassigned_to']}"
+    elif status == NOT_ON_BOARD:
+        board = "not in the ADO snapshots"
+    else:
+        board = item["state_end"] or ""
     if item["hours_logged"]:
-        bits.append(f"{item['hours_logged']:g}h logged")
-    if item["reassigned_to"]:
-        bits.append(f"reassigned to {item['reassigned_to']}")
-    if item["status"] == IDLE and item["target_date"]:
-        bits.append(f"target {item['target_date']}")
+        board += f", {item['hours_logged']:g}h logged"
     kind = f" ({item['work_item_type']})" if item["work_item_type"] else ""
-    return f"- #{item['work_item_id']} {item['title']}{kind}: {', '.join(bits)}"
+    return f"- #{item['work_item_id']} {item['title']}{kind} [ADO: {board}]"
 
 
 def render_text(report: Mapping[str, Any]) -> str:
@@ -553,34 +507,25 @@ def render_text(report: Mapping[str, Any]) -> str:
         "",
         report["disclaimer"],
         "",
-        f"At a glance: {t['items_worked']} work item(s) worked on, {t['completed']} completed, "
-        f"{t['standups']} standup(s), {t['hours_logged']:g}h logged in ADO, {t['blockers']} blocker(s).",
+        (f"At a glance: {t['items_mentioned']} work item(s) discussed in {t['standups']} standup(s), "
+         f"{t['completed']} completed this week, {t['hours_logged']:g}h logged in ADO, "
+         f"{t['unplanned']} unplanned, {t['blockers']} blocker(s)."),
     ]
-    groups = [
-        ("Completed", [i for i in report["items"] if i["status"] in COMPLETED_STATUSES]),
-        ("Worked on", [i for i in report["items"] if i["status"] == PROGRESSED]),
-        ("Reported in standups (no board change)", [i for i in report["items"] if i["status"] == REPORTED]),
-        ("Handed over", [i for i in report["items"] if i["status"] == REASSIGNED]),
-    ]
-    for heading, items in groups:
+    for heading, items in (("Completed this week", [i for i in report["items"] if i["completed"]]),
+                           ("Worked on", [i for i in report["items"] if not i["completed"]])):
         if not items:
             continue
         lines += ["", heading]
         for item in items:
             lines.append(_item_line(item))
-            for update in item["updates"]:
-                lines.append(f"    {day_label(update['date'])}: {update['summary'] or 'mentioned in the standup'}")
+            lines += [f"    {day_label(u['date'])}: {u['summary'] or MENTIONED}" for u in item["updates"]]
     for heading, entries in (("Unplanned work", report["unplanned"]), ("Blockers raised", report["blockers"]),
                              ("Follow-ups from standups", report["follow_ups"])):
         if entries:
             lines += ["", heading]
             lines += [f"- {', '.join(day_label(d) for d in e['dates'])}: {e['text']}" for e in entries]
-    idle = [i for i in report["items"] if i["status"] == IDLE]
-    if idle:
-        lines += ["", "Still open, no progress recorded this week"]
-        lines += [_item_line(i) for i in idle]
-    if not report["rows"] and not idle:
-        lines += ["", "Nothing was recorded for this week."]
+    if not report["rows"]:
+        lines += ["", "No standup updates were recorded for this week."]
     lines += ["", "Notes"] + [f"- {n}" for n in report["notes"]]
     return "\n".join(lines) + "\n"
 

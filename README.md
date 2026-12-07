@@ -8,8 +8,8 @@ A self-hosted, config-driven tool for an engineering lead. It does four things:
 - while the lead is out of office, and only then, sends transparent, clearly automated Outlook check-ins to the
   people concerned, with the acting backup in CC.
 
-It also turns a week of board changes and standup notes into a per-person **weekly summary** that the member can
-check and copy into the activity tracker their people manager reads.
+It also turns a week of standup notes into a per-person **weekly summary** that the member can check and copy
+into the activity tracker their people manager reads.
 
 It runs as one Docker container (FastAPI, SQLite and an in-process scheduler) and serves a dashboard on
 `http://127.0.0.1:8080`.
@@ -436,23 +436,22 @@ docker compose exec -T governance-agent python -m app.cli run-daily
 
 ## Weekly summaries for the activity tracker
 
-The **Weekly reports** tab builds a draft of what one person did in a week, so they do not have to write their
-activity sheet from memory. The lead generates it, sends it to the person to check, and the person corrects it and
-copies it into the tracker their people manager reads.
+The **Weekly reports** tab builds a draft of what one person reported in a week's standups, so they do not have
+to write their activity sheet from memory. The lead generates it, sends it to the person to check, and the person
+corrects it and copies it into the tracker their people manager reads.
 
 1. Open **Weekly reports**, pick a member and a week (Monday to Sunday in the lead's time zone), and click
    **Open weekly summary**. On a Monday or Tuesday the previous week is selected by default. The **Team at a
    glance** grid shows the last four weeks for everyone; each cell opens that person's summary.
 2. The summary page lists:
-   - **Work items**: completed, worked on, reported in standups only, and handed over, with the state and
-     remaining work at the start and end of the week, and the hours logged in ADO (the increase in
-     *Completed Work*);
-   - **Unplanned work**, **Blockers** and **Follow-ups**, taken from that person's own standup extractions and the
-     meeting's action items;
-   - **Daily activity**: one dated row per board change or standup line, in the column order of a typical
-     activity sheet (Date, Day, Member, Work item, Title, Activity, Category, Source, Hours logged, Status at week
-     end);
-   - items still open with no progress recorded, and notes on what the data cannot show.
+   - **Work items discussed in standups**: only the items the person talked about, each with the dated lines from
+     their standups. For context it adds each item's state in ADO at the end of the week (resolved this week,
+     closed or moved off the board, open, or reassigned) and the hours logged on it in ADO (the increase in
+     *Completed Work*). Work assigned to them that they did not mention is **not** listed;
+   - **Unplanned work**, **Blockers** and **Follow-ups**: from their standup extractions and the meeting's
+     action items assigned to them;
+   - **Daily activity**: one dated row per standup line, in the column order of a typical activity sheet (Date,
+     Day, Member, Work item, Title, Update, Category, ADO state at week end).
 3. Share it:
    - **Copy rows for Excel** copies the Daily activity table as tab-separated rows that paste straight into a
      sheet; **Download CSV** gives the same rows as a file (UTF-8, opens in Excel);
@@ -463,13 +462,17 @@ copies it into the tracker their people manager reads.
 
 How it is built:
 
-- Only from data already stored in `pulse_history.db`: the daily ADO snapshots, and the standup extractions the
-  LLM made when the meeting was ingested. Generating a summary makes no LLM call and no network call, so the same
-  week always gives the same result, and any past week can be regenerated.
-- The week is compared with the last sync before its Monday. A change is dated by the daily sync that first saw
-  it; an item that leaves the active board is shown as "closed, or moved out of the area".
-- A summary holds only that member's items, standup lines and action items. Excluded accounts
-  (`ado.exclude_emails`) have no summary. Members who have left the team stay selectable for weeks they were in.
+- From the standup extractions already stored in `pulse_history.db`: the LLM turned each Circleback meeting into
+  JSON when it was ingested. Generating a summary makes no LLM call and no network call, so the same week always
+  gives the same result, and any past week can be regenerated. The ADO state and hours come from the stored daily
+  snapshots, for the mentioned items only.
+- Summaries need Circleback (`circleback.enabled: true` and ingested standups). With it off they are empty.
+- "Resolved this week" means the item moved into a closing state between the last sync before Monday and the
+  last sync of the week. An item that leaves the active board is shown as "closed or moved off the board".
+- A standup that the LLM could not read is counted and noted, not guessed at. The same line said twice on one
+  day is listed once.
+- A summary holds only that member's standup lines and action items. Excluded accounts (`ado.exclude_emails`)
+  have no summary. Members who have left the team stay selectable for weeks they were in.
 - Board and meeting text is escaped on the page. In copied rows and CSV, a cell that starts with `=`, `+`, `-` or
   `@` gets a leading `'` so the spreadsheet never runs it as a formula; tabs and line breaks are flattened.
 - Every summary starts with a note that it was generated automatically and must be checked before use.
@@ -488,7 +491,7 @@ dark mode. Untrusted ADO and meeting text is always escaped.
 | Team | The discovered roster: role, source (team or assignee), per-stage counts, idle days, alerts. |
 | Drift & changes | All alerts with filters, the evaluation context and thresholds, and every day-over-day change. |
 | Standups | Per-member reconciliation, unplanned work, blockers and LLM status per meeting (when Circleback is enabled). |
-| Weekly reports | Pick a member and a week to open their [weekly summary](#weekly-summaries-for-the-activity-tracker); a four-week grid of the whole team. |
+| Weekly reports | Pick a member and a week to open their [weekly summary](#weekly-summaries-for-the-activity-tracker) of what they reported in standups; a four-week grid of the whole team. |
 | Notifications | Current mode with the three locks, Outlook and schedule status, check-in rules, and the full audit with each message body. |
 
 Toolbar buttons: **Sync ADO** (sync, then evaluate), **Evaluate drift**, **Ingest standups** (when enabled) and

@@ -1,7 +1,9 @@
-"""Weekly member summaries: built only from stored ADO snapshots and standup extractions.
+"""Weekly member summaries: what a member reported in standups, with each mentioned item's ADO state.
 
-The board covers one week (Monday 2026-12-07 to Wednesday) plus the Friday before as the baseline. Every
-status a work item can have this week appears once, so the expectations below pin the whole model.
+The board covers one week (Monday 2026-12-07 to Wednesday) plus the Friday before as the baseline. Alex talks
+about five items: one resolved, one that left the board, one still open, one handed to Blair and one id that is
+not on the board. Three more items are assigned to Alex and change on the board (104 handed over to Alex, 106
+idle, 107 new), but Alex never mentions them, so no report may show them.
 """
 
 from __future__ import annotations
@@ -65,7 +67,8 @@ def put_standup(db_path: Path, mid: str, day: str, members: dict[str, dict[str, 
 
 @pytest.fixture
 def week_board(db_path: Path) -> Path:
-    """101 resolved · 102 closed · 103 standups only · 104 handed to Alex · 105 handed to Blair · 106 idle · 107 new."""
+    """Mentioned: 101 resolved · 102 off the board · 103 open · 105 handed to Blair · 999 unknown.
+    Not mentioned: 104 handed to Alex · 106 idle · 107 new."""
     put_snapshot(db_path, FRI, [
         row(101, rw=8.0, cw=0.0, title="Checkout <b>retry</b> flow"), row(102, title="Refund API"),
         row(103, rw=2.0, title=FORMULA_TITLE), row(104, email=BLAIR, title="Payment webhook"),
@@ -91,13 +94,15 @@ def week_board(db_path: Path) -> Path:
         row(107, title="Hotfix login"), row(201, email=BLAIR),
     ])
     put_standup(db_path, "m-mon", MON, {
-        ALEX: {"items": {101: "Wrote the retry tests", 103: "Reviewed\tthe design\nwith QA"},
+        ALEX: {"items": {101: "Wrote the retry tests", 102: "Finished the refund API",
+                         103: "Reviewed\tthe design\nwith QA"},
                "unplanned": ["Helped support with a production incident"]},
         BLAIR: {"items": {201: "Blair's private update"}, "blockers": ["Blair's blocker"]},
     }, action_items=[{"title": "Share the rollout plan", "assignee_name": "Alex Alpha", "assignee_email": None},
                      {"title": "Book the demo", "assignee_name": "Blair Bravo", "assignee_email": None}])
     put_standup(db_path, "m-tue", TUE, {
-        ALEX: {"unplanned": ["helped support with a  production incident"],
+        ALEX: {"items": {101: "Fixed the flaky retry test", 105: "Handing the fraud rule to Blair", 999: ""},
+               "unplanned": ["helped support with a  production incident"],
                "blockers": ["Waiting for vendor API keys"]},
     })
     put_standup(db_path, "m-wed", WED, {ALEX: {"status": "failed"}})
@@ -136,79 +141,87 @@ def test_weeks_start_on_monday_and_future_weeks_are_refused() -> None:
 # =========================================================================== the report model
 
 
-def test_report_combines_the_board_and_the_members_own_standups(week_board: Path, cfg: AppConfig) -> None:
+def test_report_lists_only_the_items_the_member_talked_about(week_board: Path, cfg: AppConfig) -> None:
     report = report_for(week_board, cfg)
     items = items_by_id(report)
     assert {wid: i["status"] for wid, i in items.items()} == {
-        101: wr.RESOLVED, 102: wr.CLOSED, 103: wr.REPORTED, 104: wr.PROGRESSED, 105: wr.REASSIGNED,
-        106: wr.IDLE, 107: wr.IDLE,
-    }
-    assert [i["work_item_id"] for i in report["items"]] == [102, 101, 104, 103, 105, 106, 107]  # completed first
+        101: wr.RESOLVED, 102: wr.CLOSED, 103: wr.OPEN, 105: wr.REASSIGNED, 999: wr.NOT_ON_BOARD}
+    assert [i["work_item_id"] for i in report["items"]] == [101, 102, 103, 105, 999]  # completed first
+    for not_mentioned in ("Payment webhook", "Old spike", "Hotfix login", "#104", "#106", "#107"):
+        assert not_mentioned not in json.dumps(report)
 
     resolved = items[101]
-    assert (resolved["state_start"], resolved["state_end"]) == ("Active", "Resolved")
-    assert (resolved["remaining_start"], resolved["remaining_end"], resolved["hours_logged"]) == (8.0, 0.0, 6.0)
-    assert [(e["date"], e["hours"]) for e in resolved["events"]] == [(TUE, 3.0), (WED, 3.0)]
-    assert resolved["events"][1]["text"] == "State Active → Resolved; Remaining work 4h → 0h; Completed work 3h → 6h"
-    assert resolved["updates"] == [{"date": MON, "summary": "Wrote the retry tests", "meeting": "Daily Standup"}]
-    assert items[102]["events"] == [{"date": TUE, "text": wr.LEFT_BOARD, "hours": None}]
-    assert items[104]["events"][0]["text"] == "Assigned from Blair Bravo"
-    assert (items[104]["remaining_start"], items[104]["remaining_end"]) == (4.0, 3.0)
+    assert (resolved["state_start"], resolved["state_end"], resolved["hours_logged"]) == ("Active", "Resolved", 6.0)
+    assert resolved["completed"] and resolved["end_label"] == "Resolved"
+    assert resolved["updates"] == [
+        {"date": MON, "summary": "Wrote the retry tests", "meeting": "Daily Standup"},
+        {"date": TUE, "summary": "Fixed the flaky retry test", "meeting": "Daily Standup"},
+    ]
+    assert items[102]["completed"] and items[102]["end_label"] == "Closed or moved off the board"
+    assert (items[103]["completed"], items[103]["end_label"], items[103]["hours_logged"]) == (False, "Active", None)
     assert items[105]["reassigned_to"] == "Blair Bravo" and items[105]["end_label"] == "Reassigned to Blair Bravo"
-    assert items[107]["events"][0]["text"] == "New on the board: Active"
-    assert items[106]["target_date"] == "2026-12-18"
+    assert (items[999]["title"], items[999]["end_label"]) == ("Work item 999", "Not in the ADO snapshots")
 
-    assert report["totals"] == {"items_worked": 4, "completed": 2, "standups": 2, "hours_logged": 6.0,
+    assert report["totals"] == {"items_mentioned": 5, "completed": 2, "standups": 2, "hours_logged": 6.0,
                                 "unplanned": 1, "blockers": 1, "follow_ups": 1}
     assert report["unplanned"] == [{"text": "Helped support with a production incident", "dates": [MON, TUE]}]
     assert report["blockers"] == [{"text": "Waiting for vendor API keys", "dates": [TUE]}]
     assert report["follow_ups"] == [{"text": "Share the rollout plan", "dates": [MON]}]
-    assert report["sources"] | {"snapshots": None} == {
-        "baseline_snapshot": FRI, "snapshots": None, "standups": 3, "standups_failed": 1,
-        "circleback_enabled": True, "week_in_progress": False, "data_until": WED,
+    assert report["sources"] == {
+        "standups": 3, "standups_failed": 1, "standup_dates": [MON, TUE], "circleback_enabled": True,
+        "week_in_progress": False, "baseline_snapshot": FRI, "snapshots": [MON, TUE, WED],
     }
-    assert any("1 standup(s) could not be read" in n for n in report["notes"])
-    assert not any("in progress" in n for n in report["notes"])
+    notes = " ".join(report["notes"])
+    assert "1 standup(s) could not be read" in notes and "in progress" not in notes
+    assert "other work assigned to them in Azure DevOps is left out" in notes
 
 
-def test_activity_rows_are_dated_and_ordered_for_the_tracker(week_board: Path, cfg: AppConfig) -> None:
+def test_activity_rows_are_the_standup_lines(week_board: Path, cfg: AppConfig) -> None:
     rows = report_for(week_board, cfg)["rows"]
     assert [(r["date"], r["category"], r["work_item_id"]) for r in rows] == [
-        (MON, wr.CAT_STANDUP, 101), (MON, wr.CAT_STANDUP, 103), (MON, wr.CAT_UNPLANNED, None),
-        (MON, wr.CAT_FOLLOW_UP, None),
-        (TUE, wr.CAT_BOARD, 101), (TUE, wr.CAT_BOARD, 102), (TUE, wr.CAT_BOARD, 104), (TUE, wr.CAT_BOARD, 107),
+        (MON, wr.CAT_UPDATE, 101), (MON, wr.CAT_UPDATE, 102), (MON, wr.CAT_UPDATE, 103),
+        (MON, wr.CAT_UNPLANNED, None), (MON, wr.CAT_FOLLOW_UP, None),
+        (TUE, wr.CAT_UPDATE, 101), (TUE, wr.CAT_UPDATE, 105), (TUE, wr.CAT_UPDATE, 999),
         (TUE, wr.CAT_UNPLANNED, None), (TUE, wr.CAT_BLOCKER, None),
-        (WED, wr.CAT_BOARD, 101), (WED, wr.CAT_BOARD, 104), (WED, wr.CAT_BOARD, 105),
-    ]
+    ]  # nothing from WED: that standup failed, and board changes are never rows
     first = rows[0]
-    assert (first["day"], first["member"], first["source"], first["status"]) == (
-        "Mon", "Alex Alpha", wr.SOURCE_STANDUP, "Resolved")
-    assert rows[4]["hours"] == 3.0 and rows[5]["status"] == "Closed or moved out"
+    assert (first["day"], first["member"], first["activity"], first["status"]) == (
+        "Mon", "Alex Alpha", "Wrote the retry tests", "Resolved")
+    assert rows[7]["activity"] == wr.MENTIONED and rows[6]["status"] == "Reassigned to Blair Bravo"
 
 
 def test_a_report_only_holds_that_members_data(week_board: Path, cfg: AppConfig) -> None:
     alex = json.dumps(report_for(week_board, cfg))
     assert "Blair's private update" not in alex and "Blair's blocker" not in alex and "Book the demo" not in alex
     blair = report_for(week_board, cfg, BLAIR)
-    assert {wid: i["status"] for wid, i in items_by_id(blair).items()} == {
-        104: wr.REASSIGNED, 105: wr.IDLE, 201: wr.REPORTED}
-    assert items_by_id(blair)[105]["events"][0]["text"] == "Assigned from Alex Alpha"
+    assert {wid: i["status"] for wid, i in items_by_id(blair).items()} == {201: wr.OPEN}  # not 104 or 105
     assert blair["blockers"] == [{"text": "Blair's blocker", "dates": [MON]}]
+    assert blair["follow_ups"] == [{"text": "Book the demo", "dates": [MON]}]
     assert "Wrote the retry tests" not in json.dumps(blair)
+
+
+def test_the_same_line_twice_in_a_day_is_kept_once(week_board: Path, cfg: AppConfig) -> None:
+    put_standup(week_board, "m-mon-2", MON, {ALEX: {"items": {101: "wrote the  retry tests"}}})
+    updates = items_by_id(report_for(week_board, cfg))[101]["updates"]
+    assert [(u["date"], u["summary"]) for u in updates] == [
+        (MON, "Wrote the retry tests"), (TUE, "Fixed the flaky retry test")]
 
 
 def test_reports_are_rebuilt_identically_from_stored_data(week_board: Path, cfg: AppConfig) -> None:
     assert report_for(week_board, cfg) == report_for(week_board, cfg)
 
 
-def test_week_in_progress_without_a_baseline_and_without_standups(db_path: Path, config_dict: dict) -> None:
+def test_assigned_work_alone_gives_an_empty_summary(db_path: Path, config_dict: dict) -> None:
     cfg = parse_config(config_dict)  # Circleback off
     put_snapshot(db_path, MON, [row(101)])
+    put_snapshot(db_path, TUE, [row(101, state="Resolved", cw=4.0)])
     report = report_for(db_path, cfg, today=date(2026, 12, 9))
+    assert report["items"] == [] and report["rows"] == []
+    assert report["totals"] == {"items_mentioned": 0, "completed": 0, "standups": 0, "hours_logged": 0,
+                                "unplanned": 0, "blockers": 0, "follow_ups": 0}
     notes = " ".join(report["notes"])
-    assert "still in progress: board data up to 2026-12-07" in notes
-    assert "no sync before this week" in notes and "Circleback is off" in notes
-    assert report["totals"]["items_worked"] == 0 and items_by_id(report)[101]["status"] == wr.IDLE
+    assert "Circleback is off" in notes and "This week is still in progress." in notes
+    assert "No standup updates were recorded for this week." in wr.render_text(report)
 
 
 def test_unknown_and_excluded_members_are_refused(week_board: Path, cfg: AppConfig) -> None:
@@ -228,8 +241,8 @@ def test_team_overview_and_week_picker(week_board: Path, cfg: AppConfig) -> None
     assert [w.iso for w in weeks] == ["2026-12-14", MON, "2026-11-30"]
     assert [w["start"] for w in overview["weeks"]] == ["2026-11-30", MON, "2026-12-14"]
     alex = next(m for m in overview["members"] if m["email"] == ALEX)
-    assert [(c["items_worked"], c["completed"], c["standups"], c["empty"]) for c in alex["cells"]] == [
-        (0, 0, 0, True), (4, 2, 2, False), (0, 0, 0, True)]
+    assert [(c["items_mentioned"], c["completed"], c["standups"], c["empty"]) for c in alex["cells"]] == [
+        (0, 0, 0, True), (5, 2, 2, False), (0, 0, 0, True)]
 
 
 # =========================================================================== output formats
@@ -255,19 +268,25 @@ def test_text_summary_is_a_draft_for_the_member_to_check(week_board: Path, cfg: 
     assert text.startswith("Weekly summary: Alex Alpha (dev.alpha@example.com)\nWeek of 7 Dec – 11 Dec 2026\n")
     assert wr.DISCLAIMER in text
     for line in (
-        "- #101 Checkout <b>retry</b> flow (Task): Active → Resolved, remaining 8h → 0h, 6h logged",
-        "- #102 Refund API (Task): closed or moved out of the area",
+        "At a glance: 5 work item(s) discussed in 2 standup(s), 2 completed this week, 6h logged in ADO, "
+        "1 unplanned, 1 blocker(s).",
+        "- #101 Checkout <b>retry</b> flow (Task) [ADO: Active → Resolved this week, 6h logged]",
         "    Mon 7 Dec: Wrote the retry tests",
+        "    Tue 8 Dec: Fixed the flaky retry test",
+        "- #102 Refund API (Task) [ADO: closed or moved off the board this week]",
+        "- #105 Fraud rule (Task) [ADO: Active, reassigned to Blair Bravo]",
+        "- #999 Work item 999 [ADO: not in the ADO snapshots]",
+        "    Tue 8 Dec: Mentioned in the standup",
         "- Mon 7 Dec, Tue 8 Dec: Helped support with a production incident",
         "- Tue 8 Dec: Waiting for vendor API keys",
         "- Mon 7 Dec: Share the rollout plan",
-        "- #106 Old spike (Task): New, target 2026-12-18",
     ):
         assert line in text
-    sections = ["Completed", "Worked on", "Reported in standups", "Handed over", "Unplanned work", "Blockers raised",
-                "Follow-ups from standups", "Still open, no progress recorded this week", "Notes"]
-    assert all(f"\n{s}" in text for s in sections)
-    assert [text.index(f"\n{s}") for s in sections] == sorted(text.index(f"\n{s}") for s in sections)
+    sections = ["Completed this week", "Worked on", "Unplanned work", "Blockers raised", "Follow-ups from standups",
+                "Notes"]
+    assert all(f"\n{s}\n" in text for s in sections)
+    assert [text.index(f"\n{s}\n") for s in sections] == sorted(text.index(f"\n{s}\n") for s in sections)
+    assert "Old spike" not in text and "Still open" not in text
 
 
 # =========================================================================== HTTP, dashboard and CLI
@@ -314,6 +333,7 @@ def test_report_page_escapes_board_text_and_offers_copy_and_email(
     assert "/api/reports/weekly?member=dev.alpha@example.com&amp;week=2026-12-07&amp;format=csv" in html
     assert "week=2026-11-30" in html and "week=2026-12-14" in html  # previous / next week links
     assert "innerHTML" not in html
+    assert "Old spike" not in html and "Payment webhook" not in html  # assigned, never mentioned
 
 
 def test_long_summaries_leave_a_placeholder_in_the_email_link() -> None:
@@ -333,7 +353,7 @@ def test_dashboard_weekly_reports_tab(week_board: Path, cfg: AppConfig, frozen_t
     assert f'<option value="{ALEX}">Alex Alpha (Dev)</option>' in html
     assert '<option value="2026-12-07" selected>Week of 7 Dec – 11 Dec 2026</option>' in html  # Monday: last week
     assert "/reports/weekly?member=dev.alpha%40example.com&amp;week=2026-12-07" in html
-    assert "4 worked on · 2 done" in html and "1 blocker" in html
+    assert "5 items discussed · 2 done" in html and "1 blocker" in html
 
 
 def test_cli_weekly_report_and_backup(week_board: Path, config_dict: dict, tmp_path: Path, frozen_today: None,
