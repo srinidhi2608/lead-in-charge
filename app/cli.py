@@ -1,7 +1,7 @@
 """Command-line entrypoint: ``python -m app.cli <command>``.
 
 Commands: ``init-db``, ``check-config``, ``check-tls``, ``sync-ado``, ``evaluate-drift``,
-``ingest-circleback``.
+``ingest-circleback``, ``notify`` and ``run-daily``.
 Exit codes: 0 ok, 1 config error, 2 run failure.
 """
 
@@ -10,13 +10,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from app import __version__, db
 from app.clients.ado_client import AdoError
 from app.clients.circleback_client import CirclebackError
+from app.clients.graph_client import GraphError, graph_status
 from app.clients.llm_client import LLMError
 from app.clients.tls import (
     TLSConfigError,
@@ -27,6 +28,8 @@ from app.clients.tls import (
 )
 from app.config import AppConfig, ConfigError, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services.delta_engine import NoSnapshotError, evaluate_drift
+from app.services.notifier import NotEvaluatedError, NotifierAlreadyRunning, governance_mode, run_notifier
+from app.services.scheduler import run_daily
 from app.services.standup_ingest import CirclebackDisabledError, IngestAlreadyRunning, run_circleback_ingest
 from app.services.sync_service import run_ado_sync
 
@@ -53,9 +56,20 @@ def build_parser() -> argparse.ArgumentParser:
              "polling. Repeatable.",
     )
     ingest.add_argument("--force", action="store_true", help="Re-run reconciliations that are already up to date")
+    notify = sub.add_parser(
+        "notify",
+        help="Run the notifier: save the lead digest and handle member check-ins for the current mode",
+    )
+    notify.add_argument("--dry-run", action="store_true", help="Record previews only; never call Outlook")
+    daily = sub.add_parser("run-daily", help="Sync ADO, ingest standups, evaluate drift, then run the notifier")
+    daily.add_argument("--dry-run", action="store_true", help="Run the notifier step as a dry run")
     tls = sub.add_parser("check-tls", help="Diagnose HTTPS trust (corporate proxy / antivirus inspection)")
     tls.add_argument("urls", nargs="*", help="URLs to probe (default: the configured ADO base URL)")
     return parser
+
+
+def _today(cfg: AppConfig) -> date:
+    return datetime.now(UTC).astimezone(cfg.tz).date()
 
 
 def _iso_date(value: str) -> str:
@@ -144,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check-config":
         leave = cfg.lead_governance.leave_mode
+        mode = governance_mode(cfg, _today(cfg))
+        graph = graph_status(cfg, Secrets())
         print(f"Config OK: {config_path}")
         print(f"  ADO:        {cfg.ado.organization}/{cfg.ado.project}  area='{cfg.ado.area_path}' "
               f"(sub-areas: {cfg.ado.include_sub_areas})")
@@ -152,7 +168,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  Circleback: enabled={cfg.circleback.enabled} mode={cfg.circleback.mode} "
               f"filter='{cfg.circleback.meeting_name_filter}' lookback={cfg.circleback.lookback_days}d")
         print(f"  Leave mode: enabled={leave.enabled} auto_send={leave.auto_send_outlook} "
-              f"window={leave.start_date}..{leave.end_date}")
+              f"window={leave.start_date}..{leave.end_date} backup={leave.acting_backup_email}")
+        print(f"  Notifier:   {mode.key}: {mode.label}")
+        if not mode.locks.all_hold:
+            print(f"              sending blocked: {'; '.join(mode.locks.blocking_reasons())}")
+        print("  Outlook:    " + (f"ready ({graph['auth_mode']}, mailbox {graph['mailbox']})" if graph["usable"]
+                                   else f"dry run only ({graph['reason']})"))
+        jobs = ", ".join(f"{name} '{cron}'" for name, cron in cfg.schedule.jobs().items())
+        print("  Schedule:   " + (f"on ({cfg.lead.timezone}): {jobs}" if cfg.schedule.enabled else "off"))
         print(f"  Timezone:   {cfg.lead.timezone}")
         return 0
 
@@ -183,6 +206,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "ingest-circleback":
         return ingest_circleback(cfg, db_path, files=args.file, force=args.force)
+
+    if args.command == "notify":
+        db.init_db(db_path)
+        try:
+            summary = run_notifier(cfg, Secrets(), db_path, dry_run=args.dry_run)
+        except (NotifierAlreadyRunning, NotEvaluatedError, GraphError) as exc:
+            print(f"NOTIFIER FAILED: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(summary.to_dict(), indent=2))
+        return 0 if summary.status == "success" else 2
+
+    if args.command == "run-daily":
+        db.init_db(db_path)
+        result = run_daily(cfg, Secrets(), db_path, dry_run=args.dry_run)
+        print(json.dumps(result.to_dict(), indent=2, default=str))
+        return 0 if result.status == "success" else 2
 
     return 1  # pragma: no cover (argparse enforces a valid command)
 

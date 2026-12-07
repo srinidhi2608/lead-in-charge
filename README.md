@@ -1,2 +1,571 @@
-# lead-in-charge
-Python project for  a reusable, config-driven Delivery Governance Engine built on three transparent layers: Capturer (Work Items + Circleback), Validator (Progress &amp; Drift Rules), and Notifier (Lead Alerts $\rightarrow$ Automated Outlook Check-ins).
+# Delivery Governance Engine
+
+A self-hosted, config-driven tool for an engineering lead. It does four things:
+
+- tracks a team's Azure DevOps (ADO) work every day;
+- reconciles Circleback standup notes with the board through an LLM you choose;
+- flags stalls, deadline risk, scope creep and focus drift with plain, deterministic rules;
+- while the lead is out of office, and only then, sends transparent, clearly automated Outlook check-ins to the
+  people concerned, with the acting backup in CC.
+
+It runs as one Docker container (FastAPI, SQLite and an in-process scheduler) and serves a dashboard on
+`http://127.0.0.1:8080`.
+
+```
+ Capturer                         Validator                              Notifier
+ ─────────────────────────────    ───────────────────────────────────    ──────────────────────────────────
+ ADO area path → teams, roster,   Daily snapshot diff, stall, WIP        Lead digest (always, never emailed)
+ active work items (read-only)    inflation, deadline risk (pure         Member check-ins: dry run → Outlook
+ Circleback standups (optional)   Python). LLM only extracts JSON        draft → send, only when all three
+                                  from standup notes.                    leave-mode locks hold
+```
+
+## Contents
+
+- [Safety guarantees](#safety-guarantees)
+- [Quick start (Docker)](#quick-start-docker)
+- [Running it day to day](#running-it-day-to-day)
+- [Configuration reference](#configuration-reference)
+- [Secrets (`.env`)](#secrets-env)
+- [Connecting the services](#connecting-the-services): ADO, Circleback, LLM, Outlook
+- [The notifier: modes, locks and check-ins](#the-notifier-modes-locks-and-check-ins)
+- [Scheduler](#scheduler)
+- [Dashboard](#dashboard)
+- [CLI reference](#cli-reference)
+- [HTTP API reference](#http-api-reference)
+- [Corporate proxies and TLS inspection](#corporate-proxies-and-tls-inspection)
+- [Data and privacy](#data-and-privacy)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+
+## Safety guarantees
+
+These rules are enforced in code and covered by tests. Configuration cannot turn them off.
+
+| Guarantee | How |
+|---|---|
+| Secrets only in `.env` / the environment | Never read from YAML, never copied into the image (`.dockerignore`), never logged or shown on the dashboard. |
+| No static roster | The team comes from ADO: members of the teams whose area matches `ado.area_path`, plus assignees of active items under it, minus `ado.exclude_emails`. Sprint Capacity APIs are never called. |
+| Read-only ADO | The PAT needs only **Work Items (Read)** and **Project and Team (Read)**. The client refuses every write call. |
+| Local LLM by default | Any provider other than `ollama` is refused at startup and again before each call, unless `llm.allow_external_api: true`. With `llm.redact_emails: true`, emails become `MEMBER_n` tokens before an external call. |
+| Email is dry run or draft by default | `sendMail` is only reachable when `leave_mode.enabled`, `leave_mode.auto_send_outlook` **and** "today (lead time zone) is inside `[start_date, end_date]`" all hold. The notifier checks this to get a one-off send permit, and the Graph client checks it again before every send. |
+| Check-ins are always transparent | Fixed subject prefix `[Automated Delivery Check-in | Lead OOO]` (a code constant), an "automated message" disclosure, the acting backup always in CC, no first-person wording, a per-member cooldown. |
+| Deterministic first | Stalls, WIP inflation, deadline proximity and snapshot diffs are plain Python. The LLM only turns standup notes into validated JSON; a bad answer is retried once, then recorded as failed. |
+| Local dashboard | Published on `127.0.0.1` only. State-changing routes refuse cross-site browser requests. |
+
+## Quick start (Docker)
+
+Prerequisites: Docker with Compose v2, and an Azure DevOps PAT with the two read scopes above.
+
+```bash
+git clone <this repository> && cd lead-in-charge
+cp .env.example .env                 # then put ADO_PAT=... in .env
+```
+
+1. Edit `config/lead-config.yaml`: at least `lead.email`, `lead.timezone`, `ado.organization`, `ado.project`
+   and `ado.area_path`. The file never contains secrets or team members.
+2. Make sure `./data` is writable by the container user. The container runs as uid/gid 1000. If `id -u` /
+   `id -g` print something else on your host, set `APP_UID` and `APP_GID` in `.env`.
+3. Start it:
+
+   ```bash
+   docker compose up --build -d
+   ```
+
+4. Check it:
+
+   ```bash
+   curl -fsS http://127.0.0.1:8080/health
+   ```
+
+   ```bash
+   docker compose exec governance-agent python -m app.cli check-config
+   ```
+
+5. Open <http://127.0.0.1:8080> and press **Sync ADO**.
+
+`check-config` prints the effective setup: ADO scope, LLM provider, Circleback, leave mode, notifier mode (and why
+sending is blocked), Outlook readiness and the schedule. It exits 1 on any guardrail violation. An invalid config
+also stops the app from starting (fail closed).
+
+To also run Ollama in a container:
+
+```bash
+docker compose --profile bundled-ollama up --build -d
+```
+
+```bash
+docker compose exec ollama ollama pull mistral-nemo
+```
+
+Then set `OLLAMA_BASE_URL=http://ollama:11434` in `.env` and restart.
+
+### Without Docker
+
+```bash
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+python -m app.cli check-config
+uvicorn app.main:app --host 127.0.0.1 --port 8080 --workers 1
+```
+
+Locally the defaults are `CONFIG_PATH=config/lead-config.yaml`, `DB_PATH=data/pulse_history.db` and extra CA
+certificates from `./certs`. Set `OLLAMA_BASE_URL=http://localhost:11434` for a host Ollama. Always run a single
+worker: the scheduler runs inside the process.
+
+## Running it day to day
+
+The daily pipeline runs in this order. Each step can be run by hand, from the dashboard, from the CLI or from the
+built-in scheduler:
+
+| Step | Dashboard | CLI | What it does |
+|---|---|---|---|
+| 1. Sync ADO | **Sync ADO** (also runs step 3) | `sync-ado` | Discovers teams and roster, stores today's snapshot of active items. Re-running on the same day replaces that day's snapshot. |
+| 2. Ingest standups | **Ingest standups** (if Circleback is enabled) | `ingest-circleback` | Fetches standups and reconciles each attendee's notes with their own active items through the LLM. |
+| 3. Evaluate drift | **Evaluate drift** | `evaluate-drift` | Computes deltas and alerts for the latest snapshot and writes the Lead Digest. |
+| 4. Notifier | **Notifier dry run** (preview only) | `notify` | Saves the digest to the audit and handles member check-ins according to the current [mode](#the-notifier-modes-locks-and-check-ins). |
+
+`python -m app.cli run-daily` runs all four in order. It skips standups while Circleback is disabled and skips the
+notifier if drift evaluation failed. Either enable the [scheduler](#scheduler), or call `run-daily` from your own
+cron.
+
+The first sync is a baseline. Day-over-day deltas and WIP inflation need at least two snapshots. Stalls use ADO's
+own last-change date, so long-dormant items are flagged on day one.
+
+## Configuration reference
+
+Everything lives in `config/lead-config.yaml`, which is mounted read-only. Unknown keys are rejected, so a typo
+fails at startup instead of being ignored. The shipped file is commented and works with a local Ollama.
+
+### `lead`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `display_name` | `Delivery Lead` | Shown on the dashboard and in check-ins ("{name} is out of office…"). |
+| `email` | required | The lead's address. The default Outlook sender mailbox; the lead never receives member check-ins. |
+| `timezone` | `UTC` | IANA zone. Decides the snapshot date, working days, the leave window and the scheduler. |
+
+### `ado`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `organization`, `project` | required | `https://dev.azure.com/<organization>/<project>` |
+| `area_path` | required | e.g. `Project\Team`. Forward slashes are accepted. Teams match when one of their area values equals it (or sits under it, with `include_sub_areas`). |
+| `include_sub_areas` | `true` | WIQL `UNDER` instead of `=`, and teams mapped to child areas. |
+| `exclude_emails` | `[]` | Exact or glob, case-insensitive (`*-bot@example.com`). Never in the roster, never alerted, never emailed. |
+| `closed_states` | `Closed, Done, Removed` | Items in these states are not "active". |
+| `work_item_types` | `[]` (all) | e.g. `["User Story", "Task", "Bug"]`. |
+| `target_date_fields` | `TargetDate, DueDate, FinishDate` (`Microsoft.VSTS.Scheduling.*`) | Ordered fallback; the first non-empty field is the item's target date, otherwise it shows as MISSING. Custom fields work too. |
+| `role_inference` | see YAML | Activity and work-item-type lists used to label each member Dev, QA or Member (majority vote over their active items). |
+| `committed_states` | `Active, Committed, In Progress, Doing` | States in which an idle item counts as stalled. |
+| `closing_states` | `Resolved` | Items in these states never raise deadline risk. |
+| `api_version` | `7.1` | ADO REST API version. |
+| `base_url` | `https://dev.azure.com` | Change only for a different ADO host. |
+
+### `llm`
+
+Used only to extract structured JSON from standup notes.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `provider` | `ollama` | `ollama`, `openai`, `azure_openai`, `gemini`, `anthropic` or `openai_compatible`. |
+| `model` | `mistral-nemo` | Model (or Azure deployment model) name. |
+| `allow_external_api` | `false` | Must be `true` for any provider other than `ollama`, or the app refuses to start. |
+| `redact_emails` | `true` | Replace emails with `MEMBER_n` before external calls; mapped back locally. |
+| `base_url` | provider default | Required for `openai_compatible` and `azure_openai`. Ollama's URL comes from `OLLAMA_BASE_URL`. |
+| `azure` | none | `{deployment, api_version}`; `deployment` is required for `azure_openai`. |
+| `temperature` | `0` | 0 to 2. |
+| `timeout_seconds` | `120` | Per request. |
+| `max_output_tokens` | `1024` | Per request. |
+
+The shipped YAML has a commented example block for each online provider.
+
+### `circleback`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turns standup ingestion on. |
+| `mode` | `api_poll` | `api_poll` (the engine fetches meetings) or `webhook` (Circleback posts to the engine). |
+| `meeting_name_filter` | `standup` | Case-insensitive substring of the meeting name; `""` means all meetings. |
+| `lookback_days` | `2` | 1 to 30. |
+| `fuzzy_match_threshold` | `0.85` | Speaker or attendee to roster matching: email first, then name similarity. |
+
+### `thresholds`
+
+Working days are Monday to Friday minus `holidays`.
+
+| Key | Default | Rule |
+|---|---|---|
+| `stall_days_limit` | `3` | **Stall**: an item in a committed state with no ADO change for this many working days. High severity at twice the limit. |
+| `max_new_unplanned_items` | `2` | **WIP inflation**: a member's active count grew by at least this much since the baseline, while an item they already held is stalled or unchanged. |
+| `wip_lookback_working_days` | `5` | The WIP baseline is the snapshot this many working days back. |
+| `deadline_warning_days` | `2` | **Deadline risk**: target date within this many working days and not in a closing or closed state. Overdue is high. |
+| `focus_drift_ratio` | `0.5` | **Focus deviation** (standups): the share of standup talk that is off the board, while the board shows no movement. |
+| `silent_slippage_standups` | `2` | **Silent slippage** (standups): progress reported on an item in this many consecutive standups while ADO shows no change. |
+| `cooldown_hours_per_member` | `48` | Minimum time between two **sent** check-ins to the same member. |
+| `holidays` | `[]` | `["2026-12-25", "2027-01-01"]` |
+
+### `lead_governance.leave_mode`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | **Lock 1.** Off means calibration mode: members are never emailed. |
+| `start_date`, `end_date` | `null` | Inclusive dates in the lead's time zone. Required when enabled. **Lock 3** is "today is inside this window". |
+| `auto_send_outlook` | `false` | **Lock 2.** Off means Outlook drafts only. Requires `enabled`. |
+| `acting_backup_email` | `null` | Always CC'd on check-ins and named in the body. Required when enabled. |
+
+### `lead_governance.notifier`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `alert_types` | all five | Which alerts produce check-ins: `stall`, `deadline_risk`, `wip_inflation`, `focus_deviation`, `silent_slippage`. |
+| `min_severity` | `medium` | `low`, `medium` or `high`. Lower-severity alerts stay on the dashboard only. |
+| `max_items_per_message` | `10` | 1 to 50; the rest are summarised as "… and N more items on the board". |
+| `draft_cooldown_hours` | `24` | No second **draft** for the same member within this time. |
+| `max_snapshot_age_days` | `1` | 0 to 7. Drafts and sends are blocked when the latest ADO snapshot is older than this. |
+| `calibration_previews` | `true` | In calibration mode, record dry-run previews of what each check-in would say. |
+| `reply_to_backup` | `true` | Replies go to the acting backup. |
+| `cc_lead` | `false` | Also CC `lead.email` (the backup is always CC'd). |
+| `include_work_item_links` | `true` | Add the ADO link under each item. |
+
+The subject prefix and the disclosure sentence are not configurable. A `subject_prefix` key is rejected.
+
+### `graph`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Off, or no credentials in `.env`: every check-in is a dry run. |
+| `sender_mailbox` | `lead.email` | Mailbox that holds the drafts and sends (app-only auth). A shared mailbox is recommended. A delegated token always uses its own mailbox (`/me`). |
+| `save_to_sent_items` | `true` | Keep a copy of sent check-ins in Sent Items. |
+| `authority` | `https://login.microsoftonline.com` | Change for national clouds (e.g. `https://login.microsoftonline.us`). Must be https. |
+| `base_url` | `https://graph.microsoft.com/v1.0` | Change for national clouds (e.g. `https://graph.microsoft.us/v1.0`). Must be https. |
+
+### `schedule`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Start the in-process scheduler. |
+| `ado_sync_cron` | `30 8 * * mon-fri` | 5-field cron in `lead.timezone`. |
+| `circleback_ingest_cron` | `40 8 * * mon-fri` | Skipped while `circleback.enabled` is false. |
+| `drift_eval_cron` | `50 8 * * mon-fri` | |
+| `notifier_cron` | `0 9 * * mon-fri` | |
+
+Set any cron to `null` to leave that job out. The day-of-week field must use names (`mon-fri`): APScheduler numbers
+weekdays from Monday = 0, so a standard `1-5` would silently run Tuesday to Saturday, and numbers are rejected.
+
+## Secrets (`.env`)
+
+Copy `.env.example` to `.env`. Blank values count as not set. Whitespace and Windows line endings are trimmed.
+
+| Variable | Needed for |
+|---|---|
+| `ADO_PAT` | Every ADO sync. Scopes: Work Items (Read), Project and Team (Read). |
+| `CIRCLEBACK_API_KEY` | `circleback.mode: api_poll` (`cb_…`). |
+| `CIRCLEBACK_WEBHOOK_SECRET` | `circleback.mode: webhook` (signing secret). |
+| `OLLAMA_BASE_URL` | Ollama; default `http://host.docker.internal:11434`. |
+| `LLM_API_KEY` | Any online provider; wins over the provider-specific keys below. |
+| `OPENAI_API_KEY`, `AZURE_OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` | Provider-specific fallbacks. |
+| `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID`, `GRAPH_CLIENT_SECRET` | Outlook, app-only (recommended). |
+| `GRAPH_ACCESS_TOKEN` | Outlook, delegated token (testing; expires in about an hour). Overrides the three above. |
+| `APP_PORT`, `LOG_LEVEL`, `APP_UID`, `APP_GID` | Runtime: host port (default 8080), log level, container user ids. |
+| `CONFIG_PATH`, `DB_PATH`, `EXTRA_CA_CERTS` | Local (non-Docker) runs only; Compose sets them for the container. |
+
+## Connecting the services
+
+### Azure DevOps
+
+Create a PAT (User settings, Personal access tokens) with **Work Items: Read** and **Project and Team: Read**, and
+nothing else. Put it in `ADO_PAT`. The engine:
+
+- lists the project's teams and keeps those whose team field values match `ado.area_path`;
+- reads their members (groups are skipped) and queries active items with WIQL;
+- merges team members with assignees, drops `exclude_emails`, and infers Dev or QA from activities and item types.
+
+It never calls Sprint Capacity APIs or any write endpoint.
+
+### Circleback (optional)
+
+Set `circleback.enabled: true`, then pick a mode:
+
+- **`api_poll`**: put an API key in `CIRCLEBACK_API_KEY`. The engine reads `GET https://circleback.ai/api/meetings`
+  and each meeting's transcript when one exists. Circleback lists only meetings recorded by the key's owner, so
+  use the key of the person whose Circleback records the standup.
+- **`webhook`**: create a Circleback automation that posts to `/api/webhooks/circleback`, and put its signing
+  secret in `CIRCLEBACK_WEBHOOK_SECRET`. Every request's `X-Signature` (HMAC-SHA256 of the raw body) is checked
+  before anything is parsed; unsigned or badly signed requests get 401. The dashboard stays on `127.0.0.1`, so
+  publish **only that one path** through your reverse proxy or tunnel, never the whole dashboard. The route returns
+  404 unless webhook mode is on.
+
+You can also import exported meeting JSON offline:
+
+```bash
+python -m app.cli ingest-circleback --file standup.json
+```
+
+Each attendee is matched to the ADO roster (email first, then name). Only that member's own active items go into
+their prompt, and the meeting text is passed as data, not as instructions. The LLM returns matched items,
+unplanned work, blockers and an off-board ratio. These drive the `focus_deviation` and `silent_slippage` alerts and
+the **Standups** tab.
+
+### LLM
+
+The default is a local Ollama, so standup notes never leave your machine. To use an online provider, replace the
+`llm` block with one of the commented examples in the YAML, set `allow_external_api: true` and put the key in
+`.env`. Keep `redact_emails: true` unless you have a reason not to.
+
+### Outlook (Microsoft Graph, optional)
+
+The notifier works without Outlook: it records dry-run previews you can read on the **Notifications** tab. To
+create drafts, and later send, register an app in Microsoft Entra ID:
+
+1. **App registrations, New registration.** Single tenant is enough. Note the tenant id and the client id.
+2. **Certificates & secrets.** Create a client secret.
+3. **API permissions, Microsoft Graph, Application permissions.** Add `Mail.ReadWrite` (drafts). Add `Mail.Send`
+   only if you will ever turn on `auto_send_outlook`. Grant admin consent.
+4. **Limit the app to the sender mailbox.** Application mail permissions otherwise cover every mailbox in the
+   tenant. In Exchange Online PowerShell:
+
+   ```powershell
+   New-ApplicationAccessPolicy -AppId <client-id> -PolicyScopeGroupId checkins-senders@example.com `
+     -AccessRight RestrictAccess -Description "Delivery Governance Engine"
+   Test-ApplicationAccessPolicy -Identity checkins@example.com -AppId <client-id>
+   ```
+
+   The group is a mail-enabled security group that contains only the sender mailbox. Exchange Online RBAC for
+   Applications works too.
+5. Put `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID` and `GRAPH_CLIENT_SECRET` in `.env`, then set `graph.enabled: true`
+   and `graph.sender_mailbox` (a shared mailbox such as `checkins@example.com` is recommended) in the YAML.
+6. Check it with `python -m app.cli check-config`. The `Outlook:` line says `ready (app, mailbox …)` or why it is
+   in dry-run only.
+
+For a quick test you can instead put a delegated token with `Mail.ReadWrite` (and `Mail.Send`) in
+`GRAPH_ACCESS_TOKEN`. Drafts and sends then use that user's own mailbox, and the token expires after about an
+hour.
+
+Each check-in is plain text and carries the header `X-Delivery-Governance: automated-check-in`, so mail rules can
+recognise it.
+
+## The notifier: modes, locks and check-ins
+
+The mode is decided on every run, in the lead's time zone. The **Notifications** tab and `check-config` both show
+the current mode and the state of each lock.
+
+| Mode | When | Member check-ins |
+|---|---|---|
+| `calibration` | `leave_mode.enabled: false` | Never emailed. With `calibration_previews`, recorded as dry-run previews. |
+| `leave_draft` | enabled, but `auto_send_outlook: false` or today is outside the window | Saved as **Outlook drafts** in the sender mailbox. Nothing is sent. |
+| `leave_send` | enabled **and** `auto_send_outlook` **and** today inside `[start_date, end_date]` | **Sent**, with the acting backup in CC. |
+
+In every mode, the first run that is not a dry run records the snapshot's Lead Digest in the audit as `saved`. It
+is never emailed, and it stays available at `/api/digest/latest`.
+
+How a run decides:
+
+- **Dry run.** Without Graph credentials, with `graph.enabled: false`, or when you ask for a dry run (`notify
+  --dry-run`, the dashboard button), nothing leaves the process. Each check-in is recorded as `dry_run`.
+- **Who gets one.** Each assigned member with at least one alert that passes `alert_types` and `min_severity` gets
+  one check-in listing all those alerts. Unassigned items, excluded identities and the lead are skipped.
+- **Fresh data only.** The notifier works from the latest *evaluated* snapshot. It refuses to run (409) if that
+  snapshot was never evaluated or was re-synced afterwards; run **Evaluate drift** first. Drafts and sends are
+  `blocked` when the snapshot is older than `max_snapshot_age_days`.
+- **Cooldowns.** When sending, a member who was sent a check-in within `thresholds.cooldown_hours_per_member`
+  (48h) is skipped with `skipped_cooldown`. When drafting, the same applies to a draft made within
+  `notifier.draft_cooldown_hours` (24h), so drafts do not pile up.
+- **Failures.** If Graph rejects the credentials, the remaining check-ins of that run are not attempted. Any other
+  Graph error fails only that one check-in.
+
+Every decision is written to the `notification_audit` table with its mode, recipient, CC, subject, full body,
+status and reason: `saved`, `dry_run`, `drafted`, `sent`, `skipped_cooldown`, `blocked` or `failed`.
+
+### What a check-in looks like
+
+```
+Subject: [Automated Delivery Check-in | Lead OOO] 2 items to review (2026-12-07)
+To:      alex@example.com
+Cc:      acting.backup@example.com
+Reply-To: acting.backup@example.com
+
+Hello Alex,
+
+This is an automated message from the Delivery Governance Engine. Delivery Lead is out of office from
+2026-12-07 to 2026-12-18. acting.backup@example.com is the acting backup and is copied on this message.
+
+It was generated from Azure DevOps by fixed rules, without human review, so it can be out of date. It is not an
+assessment of anyone's work.
+
+What the board shows as of 2026-12-07:
+
+1. #102 Payment retry
+   Deadline risk (Medium): Target date 2026-12-08 is 1 working day away; still Active
+   https://dev.azure.com/your-ado-org/YourProject/_workitems/edit/102
+2. #101 Checkout flow
+   Stall (Medium): No ADO activity for 4 working days (last change 2026-12-01); still Active, 4h remaining
+   https://dev.azure.com/your-ado-org/YourProject/_workitems/edit/101
+
+If the board is already up to date, nothing else is needed: updating the work items in Azure DevOps is enough.
+For blockers or questions, please contact acting.backup@example.com (replies to this message go to them).
+
+Delivery Governance Engine (automated check-in)
+```
+
+### A safe way to go live
+
+1. **Calibrate** with leave mode off for a week or two. Read the digest and the dry-run previews, and tune
+   `thresholds`, `notifier.alert_types` and `min_severity` until the alerts are ones you would raise yourself.
+2. Before you leave, set `leave_mode.enabled: true`, the dates and `acting_backup_email`, keep
+   `auto_send_outlook: false`, and run the notifier. Review the **drafts** in the sender mailbox.
+3. Only if the drafts are right, set `auto_send_outlook: true`. Sending starts on `start_date` and stops after
+   `end_date` without further changes. Restart the container after editing the YAML.
+
+## Scheduler
+
+With `schedule.enabled: true`, an APScheduler `BackgroundScheduler` starts with the app and runs one job per cron,
+in `lead.timezone`. Each job runs at most once at a time, missed runs are coalesced, and a run up to an hour late
+still happens. The **Notifications** tab lists every job with its next run time. `/health` reports whether the
+scheduler is running.
+
+Leave it off to drive the pipeline from the dashboard, or from an external scheduler such as cron:
+
+```bash
+docker compose exec -T governance-agent python -m app.cli run-daily
+```
+
+## Dashboard
+
+`http://127.0.0.1:${APP_PORT}`: server-rendered, with no build step and no external assets. It works in light and
+dark mode. Untrusted ADO and meeting text is always escaped.
+
+| Tab | Shows |
+|---|---|
+| Overview | KPI tiles; team workload by stage; the target-date horizon (overdue, due soon, next two weeks, later, missing); top alerts; changes since the previous snapshot. |
+| Work items | Every active item, with search, filters (state, type, assignee, horizon, alerts) and sortable columns. Filters are kept in the URL. |
+| Team | The discovered roster: role, source (team or assignee), per-stage counts, idle days, alerts. |
+| Drift & changes | All alerts with filters, the evaluation context and thresholds, and every day-over-day change. |
+| Standups | Per-member reconciliation, unplanned work, blockers and LLM status per meeting (when Circleback is enabled). |
+| Notifications | Current mode with the three locks, Outlook and schedule status, check-in rules, and the full audit with each message body. |
+
+Toolbar buttons: **Sync ADO** (sync, then evaluate), **Evaluate drift**, **Ingest standups** (when enabled) and
+**Notifier dry run**. There is deliberately no "send" button: real drafts and sends happen only through
+`python -m app.cli notify`, `POST /api/notify/run`, or the scheduler, and always follow the mode.
+
+## CLI reference
+
+Run inside the container with `docker compose exec governance-agent python -m app.cli <command>`, or locally with
+`python -m app.cli <command>`. Global options: `--config PATH`, `--db PATH`, `--version`. Exit codes: 0 ok,
+1 configuration error, 2 run failure.
+
+| Command | Purpose |
+|---|---|
+| `init-db` | Create or migrate `data/pulse_history.db`. |
+| `check-config` | Validate the YAML and print the effective setup, the notifier mode and Outlook readiness. |
+| `check-tls [URL…]` | Diagnose HTTPS trust (default: the ADO URL). |
+| `sync-ado` | One ADO discovery and snapshot. |
+| `evaluate-drift [--date YYYY-MM-DD] [--markdown]` | Alerts and the Lead Digest; `--markdown` prints the digest. |
+| `ingest-circleback [--file F.json]… [--force]` | Poll Circleback, or import meeting JSON files, and reconcile. `--force` re-runs finished reconciliations. |
+| `notify [--dry-run]` | Run the notifier in the current mode. `--dry-run` never calls Outlook. |
+| `run-daily [--dry-run]` | Sync, ingest, evaluate, notify. `--dry-run` applies to the notifier step. |
+
+## HTTP API reference
+
+All routes are on the dashboard's address. `POST` routes (except the webhook) refuse cross-site browser requests
+with 403; `curl` and scripts are unaffected.
+
+| Route | Purpose |
+|---|---|
+| `GET /health` | Status, DB schema version, LLM mode, notifier mode, scheduler state. |
+| `POST /api/sync/ado` | Run a sync. 409 while one is running, 503 without `ADO_PAT`, 502 on ADO errors. |
+| `GET /api/roster/latest` | Discovered teams and members. |
+| `GET /api/work-items/latest` | Active items. Query: `state`, `type`, `assignee` (email or `unassigned`), `horizon`, `alert`, `q`, `sort`, `order`. |
+| `GET /api/sync/runs?limit=` | Recent runs of every pipeline. |
+| `POST /api/drift/evaluate?snapshot_date=` | Evaluate drift (default: the latest snapshot). |
+| `GET /api/drift/alerts/latest` | Alerts for the latest snapshot. |
+| `GET /api/digest/latest?format=json\|md\|html` | The Lead Digest. |
+| `POST /api/ingest/circleback?force=` | Poll Circleback, or re-run pending reconciliations in webhook mode. |
+| `POST /api/webhooks/circleback` | Circleback webhook (webhook mode only; `X-Signature` required). |
+| `GET /api/standups/recent?days=` | Recent standups and reconciliations. |
+| `POST /api/notify/run?dry_run=` | Run the notifier. 409 if already running or the snapshot is not evaluated; 502 if a check-in failed. |
+| `GET /api/notifications?limit=&status=&recipient=` | The notification audit, newest first. |
+| `GET /api/governance` | Mode, locks, Outlook status, schedule and notifier settings. |
+
+## Corporate proxies and TLS inspection
+
+The symptom is `CERTIFICATE_VERIFY_FAILED: self-signed certificate in certificate chain`. A proxy, VPN or antivirus
+is re-signing HTTPS traffic.
+
+- **At runtime:** put your organisation's root CA (PEM or DER `.pem`, `.crt` or `.cer`) in `./certs/` and restart.
+  It is added to the public CAs; verification stays on. Diagnose with:
+
+  ```bash
+  docker compose exec governance-agent python -m app.cli check-tls
+  ```
+
+  Step-by-step export instructions are in [`certs/README.md`](certs/README.md).
+- **During the build**, if `pip` fails, pass the CA as a build secret. It is used only for the build and never
+  stored in the image:
+
+  ```bash
+  docker build --secret id=build_ca,src=/path/to/ca.pem .
+  ```
+
+The engine never disables verification. Every outbound client (ADO, Circleback, LLM, Graph) uses the same trust
+store.
+
+## Data and privacy
+
+- All state is in one SQLite file, `./data/pulse_history.db`: snapshots, alerts, digests, standups,
+  reconciliations and the notification audit. Back it up or delete it like any file. The schema migrates itself
+  on startup.
+- The dashboard has no login; that is why it is bound to `127.0.0.1`. Do not publish it.
+- With Ollama, nothing leaves your network except the calls to ADO, Circleback and (when enabled) Microsoft Graph.
+- Team members are never configured by hand, and their names and emails never go in the YAML or the repository.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Container exits at startup with a config error | Run `check-config`; it names the key. Common causes: an online LLM without `allow_external_api: true`, leave mode enabled without dates or backup, numeric weekdays in a cron. |
+| `Cannot open SQLite database` at startup | Set `APP_UID` / `APP_GID` in `.env` to your `id -u` / `id -g`, or `chown` the folder. |
+| ADO 401 or 203 | The PAT is wrong, expired, or lacks the two read scopes. |
+| No teams or roster found | `area_path` must match a team's area value exactly (or be its parent with `include_sub_areas`). |
+| Standups are fetched but not reconciled | The **Standups** tab's Meetings table explains each meeting: name filter, lookback window, no attendee matched to the roster, or no notes. |
+| Circleback returns no meetings | The API key only lists meetings its owner recorded. Use the recorder's key, or webhook mode. |
+| Notifier returns 409 "not evaluated" | Run **Evaluate drift** (or `evaluate-drift`) after the latest sync. |
+| Check-ins are `blocked` | The ADO snapshot is older than `notifier.max_snapshot_age_days`; sync first. |
+| `Outlook: dry run only (...)` | The reason is printed: `graph.enabled` is false, or credentials are missing. |
+| Graph 403 `ErrorAccessDenied` | Admin consent is missing, or the application access policy does not include the sender mailbox. |
+| Check-ins drafted but never sent | Expected unless all three locks hold. `check-config` lists the lock that blocks sending. |
+
+## Development
+
+```bash
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+pytest -q
+```
+
+Tests are offline: every HTTP call is mocked with `respx`, and no real secrets are needed. To run them inside the
+image:
+
+```bash
+docker build --target test -t dga-test . && docker run --rm dga-test
+```
+
+Project layout:
+
+```
+app/
+  main.py               FastAPI app, routes, scheduler lifecycle
+  cli.py                python -m app.cli
+  config.py             YAML schema and guardrail validators, secrets
+  db.py                 SQLite (WAL) and ordered migrations
+  clients/              ado_client, circleback_client, llm_client, graph_client, tls, _http (retries)
+  services/             sync_service, delta_engine, standup_ingest, reconciler, notifier, scheduler, dashboard
+  templates/            dashboard.html, digest.html
+config/lead-config.yaml shipped configuration (no secrets, no roster)
+certs/                  optional corporate root CAs (git-ignored)
+data/                   SQLite database (git-ignored)
+tests/                  one test module per phase, plus TLS
+```
+
+`PLAN.md` records each phase, its decisions and its verification. `CLAUDE.md` lists the conventions and the
+guardrails that contributions must keep.

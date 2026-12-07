@@ -11,13 +11,14 @@ from __future__ import annotations
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 from app import db
 from app.config import AppConfig
 from app.services import delta_engine as de
 from app.services import reconciler as rc
+from app.services.notifier import RUN_TYPE as NOTIFIER_RUN_TYPE
 from app.services.standup_ingest import RUN_TYPE as INGEST_RUN_TYPE
 from app.services.sync_service import RUN_TYPE as SYNC_RUN_TYPE
 
@@ -29,6 +30,20 @@ ALERT_FILTERS = (("any", "Any alert"), ("none", "No alerts"), (de.ALERT_STALL, "
 # Standup reconciliation status → (status colour role, label); always rendered with an icon.
 RECON_STATUS = {"success": ("good", "Reconciled"), "failed": ("critical", "Failed")}
 STANDUP_WINDOW_DAYS = 14
+# Notification audit status → (status colour role or None for neutral, label). Coloured ones get an icon too.
+AUDIT_STATUS = {
+    "sent": ("good", "Sent"),
+    "drafted": ("good", "Draft saved"),
+    "dry_run": (None, "Dry run"),
+    "saved": (None, "Digest saved"),
+    "skipped": (None, "Skipped"),
+    "skipped_cooldown": ("warning", "Cooldown"),
+    "blocked": ("serious", "Blocked"),
+    "failed": ("critical", "Failed"),
+}
+AUDIT_MODE_LABELS = {"calibration": "Calibration", "leave_draft": "Leave: drafts", "leave_send": "Leave: send",
+                     "dry_run": "Dry run"}
+NOTIFICATION_LIMIT = 200
 # Per-meeting state on the Standups tab → (status colour role, label, what to do about it).
 MEETING_STATE = {
     "reconciled": ("good", "Reconciled", ""),
@@ -459,3 +474,59 @@ def standups_api(conn: sqlite3.Connection, cfg: AppConfig, *, today: date, days:
         "count": len(view["rows"]),
         "reconciliations": [{k: v for k, v in r.items() if k not in hidden} for r in view["rows"]],
     }
+
+
+# =========================================================================== notifications (Phase 4)
+
+
+def notifications_view(
+    conn: sqlite3.Connection, cfg: AppConfig, governance: Mapping[str, Any], *, limit: int = NOTIFICATION_LIMIT
+) -> dict[str, Any]:
+    """The Notifications tab: mode and locks, Outlook readiness, schedule, and the audit trail."""
+    snapshot = db.latest_snapshot_date(conn)
+    names = {m["email"]: m["display_name"] for m in db.list_roster(conn, snapshot)} if snapshot else {}
+    rows = []
+    for n in db.list_notifications(conn, limit=limit):
+        status, label = AUDIT_STATUS.get(n["status"], (None, n["status"]))
+        when = datetime.fromisoformat(n["created_at"]).astimezone(cfg.tz)
+        recipient = n["recipient_email"]
+        name = names.get(recipient) or ("Lead digest" if n["notification_type"] == "lead_digest" else recipient)
+        rows.append({
+            **n,
+            "when": when.strftime("%Y-%m-%d %H:%M"),
+            "status_key": n["status"],
+            "status": status,
+            "status_label": label,
+            "mode_label": AUDIT_MODE_LABELS.get(n["mode"], n["mode"]),
+            "recipient_name": name,
+            "search": " ".join([name, recipient, n["subject"], n["reason"] or "", *n["cc"]]).lower(),
+        })
+    counts = Counter(r["status_key"] for r in rows)
+    runs = db.recent_runs(conn, run_type=NOTIFIER_RUN_TYPE, limit=1)
+    mode = governance["mode"]
+    kpis = [
+        {"label": "Sent", "value": counts.get("sent", 0), "sub": "Only when all three locks hold"},
+        {"label": "Drafts saved", "value": counts.get("drafted", 0), "sub": "In the sender's Drafts folder"},
+        {"label": "Dry runs", "value": counts.get("dry_run", 0), "sub": "Previews; nothing left the server"},
+        {"label": "Cooldown skips", "value": counts.get("skipped_cooldown", 0),
+         "sub": f"Sends {cfg.thresholds.cooldown_hours_per_member:g}h · drafts "
+                f"{cfg.lead_governance.notifier.draft_cooldown_hours:g}h"},
+        {"label": "Blocked / failed", "value": counts.get("blocked", 0) + counts.get("failed", 0),
+         "status": "critical" if counts.get("failed") else ("serious" if counts.get("blocked") else None),
+         "sub": "See the reason column"},
+    ]
+    return {
+        **governance,
+        "mode_status": "critical" if mode["key"] == "leave_send" else ("warning" if mode["key"] == "leave_draft"
+                                                                       else None),
+        "rows": rows,
+        "limit": limit,
+        "kpis": kpis,
+        "last_run": runs[0] if runs else None,
+        "filters": {
+            "statuses": [(k, AUDIT_STATUS[k][1]) for k in AUDIT_STATUS if counts.get(k)],
+            "recipients": sorted({(r["recipient_email"], r["recipient_name"]) for r in rows},
+                                 key=lambda kv: kv[1].casefold()),
+        },
+    }
+

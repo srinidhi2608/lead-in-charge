@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☐
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑
 
 ---
 
@@ -36,9 +36,12 @@ llm:             { provider: ollama|openai|azure_openai|gemini|anthropic|openai_
 circleback:      { enabled, mode: api_poll|webhook, meeting_name_filter, lookback_days, fuzzy_match_threshold }
 thresholds:      { stall_days_limit, max_new_unplanned_items, wip_lookback_working_days, deadline_warning_days,
                    focus_drift_ratio, silent_slippage_standups, cooldown_hours_per_member, holidays[] }
-lead_governance: { leave_mode: { enabled, start_date, end_date, auto_send_outlook, acting_backup_email } }
-graph:           { enabled, sender_mailbox? }                                              # defaults to lead.email
-schedule:        { enabled, ado_sync_cron, circleback_ingest_cron, drift_eval_cron, notifier_cron }
+lead_governance: { leave_mode: { enabled, start_date, end_date, auto_send_outlook, acting_backup_email },
+                   notifier: { alert_types[], min_severity, max_items_per_message, draft_cooldown_hours,      # Phase 4
+                               max_snapshot_age_days, calibration_previews, reply_to_backup, cc_lead,
+                               include_work_item_links } }
+graph:           { enabled, sender_mailbox?, save_to_sent_items, authority, base_url }    # sender defaults to lead.email
+schedule:        { enabled, ado_sync_cron, circleback_ingest_cron, drift_eval_cron, notifier_cron }  # null = job off
 ```
 
 Validators: a non-`ollama` provider requires `allow_external_api: true`;
@@ -235,12 +238,14 @@ icon and a label. Light and dark both follow `prefers-color-scheme`.
   `horizon`, `alert` (`any|none|stall|deadline_risk`), `q`, `sort` (`id|title|type|state|assignee|remaining|target|
   idle|alerts`) and `order`. Each item includes an `insight` object (horizon, working days to target, idle days,
   alerts).
-- [ ] **Planned views**:
+- [x] **Planned views**:
   - Phase 3 (done, see Phase 3) adds a *Standups* tab: per-member reconciliation (matched items, unplanned work, blockers,
     off-board ratio), `focus_deviation` and `silent_slippage` badges in the existing alert columns, and an LLM
     provider/status line per run.
-  - Phase 4 adds a *Notifications* tab: the audit table (mode, status, recipient, CC, cooldown) and the
-    dry-run / draft / send buttons beside Sync ADO.
+  - Phase 4 (done, see Phase 4) adds a *Notifications* tab: the mode and its three locks, Outlook and schedule
+    status, and the audit table (mode, status, recipient, CC, cooldown, full message). The toolbar gets a
+    *Notifier dry run* button. There is deliberately no draft or send button: those follow the mode and run from
+    the CLI, the API or the scheduler.
 
 ## Phase 2: Daily Progress Delta & Deterministic Drift Engine
 
@@ -485,29 +490,69 @@ standup_reconciliations(id PK, meeting_id FK → circleback_meetings ON DELETE C
 
 ## Phase 4: Transparent Outlook Notifier & Scheduler
 
-**Files:** `app/clients/graph_client.py`, `app/services/notifier.py`, the
-APScheduler wiring in `app/main.py`, the dashboard buttons and *Notifications* tab, and the CLI commands
-`notify` and `run-daily`. The notifier reads the persisted `drift_alerts` rows (stable ids) and skips
-unassigned alerts.
+**Files:** `app/clients/graph_client.py`, `app/services/notifier.py`, `app/services/scheduler.py`, the
+scheduler lifecycle and routes in `app/main.py`, the *Notifications* tab, and the CLI commands `notify` and
+`run-daily`. The notifier reads the persisted `drift_alerts` rows (stable ids) and skips unassigned alerts.
 
-- [ ] **Graph auth**: a client-credentials token from `login.microsoftonline.com/{tenant}/oauth2/v2.0/token` (scope `https://graph.microsoft.com/.default`), or a delegated `GRAPH_ACCESS_TOKEN`. The mailbox path is `/me` for a delegated token and `/users/{sender_mailbox}` for app-only auth.
-- [ ] `create_draft()` calls `POST …/messages`. `send_mail()` calls `POST …/sendMail` and requires a `SendPermit`, which only the notifier's dual-lock check can construct. The client also re-checks the locks itself.
-- [ ] **Modes**:
-  - Calibration (leave mode disabled): save the Lead Digest only, and never email members.
+- [x] **Graph auth**: a client-credentials token from `{graph.authority}/{tenant}/oauth2/v2.0/token` (scope `https://graph.microsoft.com/.default`), cached until two minutes before expiry, or a delegated `GRAPH_ACCESS_TOKEN`. The mailbox path is `/me` for a delegated token and `/users/{sender_mailbox}` for app-only auth.
+- [x] `create_draft()` calls `POST …/messages`. `send_mail()` calls `POST …/sendMail` and requires a `SendPermit`, which only `issue_send_permit()` (the dual-lock check) can construct. The client re-checks the three locks against its own config and clock, and the permit's day, recipient and backup, before every send.
+- [x] **Modes** (`notifier.governance_mode()`, the single source for the dashboard, CLI and API):
+  - Calibration (leave mode disabled): save the Lead Digest only, and never email members. With `notifier.calibration_previews`, the would-be check-ins are recorded as `dry_run` previews.
   - Leave mode with auto-send off, or with today outside the window: create Drafts. Without Graph credentials, write a `dry_run` row to `notification_audit`.
   - Leave mode with auto-send on and today inside `[start, end]`: send the check-in to the flagged member and CC `acting_backup_email`.
-- [ ] **Message**: the subject is the constant prefix `[Automated Delivery Check-in | Lead OOO]`. The body opens with the automated-message disclosure and the name of the acting backup, and lists the factual alert items. It never uses first-person wording as the lead.
-- [ ] **Cooldown**: no member gets a second send within `cooldown_hours_per_member` (default 48h), based on the `notification_audit` timestamps. Drafts have their own cooldown so they don't pile up.
-- [ ] **Scheduler**: when `schedule.enabled`, `BackgroundScheduler` runs one CronTrigger per job in `lead.timezone`. The dashboard gets the buttons Sync ADO, Ingest Circleback, Evaluate Drift and Run Notifier (Dry-Run), plus a notification audit table.
+- [x] **Message**: the subject is the constant prefix `[Automated Delivery Check-in | Lead OOO]`. The body opens with the automated-message disclosure and the name of the acting backup, and lists the factual alert items. It never uses first-person wording as the lead. Drafts and sends both go through `OutgoingMessage.check_transparency()` (prefix, disclosure, backup in CC).
+- [x] **Cooldown**: no member gets a second send within `cooldown_hours_per_member` (default 48h), based on the `notification_audit` timestamps. Drafts have their own cooldown (`notifier.draft_cooldown_hours`, default 24h) so they don't pile up.
+- [x] **Scheduler**: when `schedule.enabled`, `BackgroundScheduler` runs one CronTrigger per job in `lead.timezone`. The dashboard has the buttons Sync ADO, Evaluate drift, Ingest standups and Notifier dry run, plus the notification audit table.
 
-**Migration 5**
+**Implementation notes (beyond the plan above)**
+- **Configurable** (`lead_governance.notifier`): `alert_types`, `min_severity`, `max_items_per_message` (the rest
+  are summarised as "… and N more"), `draft_cooldown_hours`, `max_snapshot_age_days`, `calibration_previews`,
+  `reply_to_backup`, `cc_lead` and `include_work_item_links`. `graph` gained `save_to_sent_items`, `authority` and
+  `base_url` (https only, for national clouds). A schedule cron set to `null` leaves that job out. The subject
+  prefix and the disclosure stay code constants; a `subject_prefix` key is rejected by `extra="forbid"`.
+- **Fresh, evaluated data only.** The notifier refuses to run (`NotEvaluatedError`, 409) unless the latest
+  snapshot has a drift evaluation that is newer than its last sync. Drafts and sends are `blocked` when
+  the snapshot is older than `max_snapshot_age_days`.
+- **Graph is never called inside a DB transaction.** The run reads everything first, then delivers each check-in
+  and writes its audit row in its own short transaction. A Graph auth failure stops the remaining attempts of
+  that run (`failed`, "not attempted"); any other Graph error fails only that check-in.
+- **Message details**: plain-text body (no HTML from ADO titles), `Reply-To` the backup, and the header
+  `X-Delivery-Governance: automated-check-in`. Selection skips unassigned alerts, `exclude_emails` and the lead.
+- **Lead digest**: recorded once per snapshot as `lead_digest` / `saved` (never emailed). Dry runs do not record it.
+- **Routes**: `POST /api/notify/run?dry_run=` (409 already running or not evaluated, 503 Graph configuration,
+  502 Graph or check-in failure with the summary), `GET /api/notifications?limit&status&recipient`,
+  `GET /api/governance` (mode, locks, Graph status, schedule with next runs, notifier settings). `/health` adds
+  `governance_mode` and `scheduler`.
+- **Cross-site guard**: state-changing routes (sync, evaluate, ingest, notify) refuse browser requests from another
+  site (`Sec-Fetch-Site: cross-site`, or an `Origin` that is not the dashboard's host) with 403, so a page on
+  another site cannot trigger drafts or sends through the lead's browser. The webhook keeps its own HMAC check.
+- **CLI**: `notify [--dry-run]` and `run-daily [--dry-run]` (sync → ingest, skipped while Circleback is off →
+  drift → notifier, skipped if drift failed). `check-config` prints the notifier mode, why sending is blocked,
+  Outlook readiness and the schedule.
+- **Scheduler**: jobs use `max_instances=1`, `coalesce=True` and a one-hour misfire grace. It is started in the app
+  lifespan and shut down on exit; the job list and next runs are logged at startup.
+
+**Migration 5 (as built)**
 ```sql
-notification_audit(id PK, created_at, notification_type, mode, recipient_email, cc_email, subject, body,
-                   graph_message_id, status CHECK(status IN ('saved','dry_run','drafted','sent','blocked',
-                   'skipped_cooldown','failed')), reason, alert_ids_json)
+notification_audit(id PK AUTOINCREMENT, run_id, created_at, snapshot_date,
+                   notification_type CHECK(IN ('member_checkin','lead_digest')),
+                   mode CHECK(IN ('calibration','leave_draft','leave_send','dry_run')),
+                   recipient_email, cc_json, subject, body, graph_message_id,
+                   status CHECK(IN ('saved','dry_run','drafted','sent','blocked','skipped','skipped_cooldown','failed')),
+                   reason, alert_ids_json)
+-- ix_notify_recipient (recipient_email, status, created_at), ix_notify_created (created_at)
 ```
 
-**Tests: `tests/test_phase4_outlook_guards.py`**: a matrix over enabled, auto_send and in/out of window, asserting that `/sendMail` is called only when all three locks hold (respx route call counts). Also: calibration mode never emails members; every check-in has the prefix, the disclosure and the CC; the cooldown at the 47h and 49h boundaries; dry-run without credentials; token acquisition; `send_mail` without a permit raises; and the scheduler registers jobs only when enabled.
+**Tests: `tests/test_phase4_outlook_guards.py`** (41 tests): the 16-case matrix over enabled, auto_send and the
+window (unset / before / inside / after), asserting that `/sendMail` is called only when all three locks hold
+(respx route call counts). Also: calibration never emails members and saves the digest once; every check-in has
+the prefix, the disclosure, the CC, the Reply-To and the header, and no first-person wording; the prefix and
+disclosure cannot be configured; `SendPermit` cannot be built directly and `send_mail` re-checks the locks even
+when the config validators are bypassed; send cooldown at 47h and 49h; draft cooldown; dry run without
+credentials and on request; stale data blocked; auth failure stops further attempts, a transient failure fails
+one check-in; token errors never echo the secret; delegated tokens use `/me`; selection rules and capping; the
+evaluation requirement; the scheduler registers jobs only when enabled and starts and stops with the app; the
+API, the Notifications tab, cross-site refusal and CLI `notify` / `run-daily`; migration v4 → v5.
 
 **Verification**
 ```bash
@@ -515,6 +560,34 @@ pytest -q
 docker compose up --build -d && curl -fsS http://127.0.0.1:8080/health
 curl -fsS -X POST http://127.0.0.1:8080/api/notify/run?dry_run=true && docker compose down
 ```
+
+**Verification log (Phase 4)**
+- [x] `pytest -q` gives 207 passed (166 earlier + 41 for Phase 4) on Python 3.13 and 3.12.3. `ruff` (E,F,W,I,B,UP,SIM)
+  is clean.
+- [x] The image builds (runtime and test targets). `docker run --rm dga-test` gives 204 passed and 3 skipped.
+- [x] End-to-end with `docker compose up` (container `healthy`, schema v5, scheduler running) against the mock ADO
+  server and an HTTPS mock of the identity platform and Graph, whose certificate is signed by a test root CA
+  in `./certs`:
+  - `POST /api/notify/run` before any snapshot returns 409; after Sync ADO and Evaluate drift (4 members,
+    6 alerts) a request with `Origin: https://evil.example` returns 403.
+  - Calibration (API): digest `saved`, 4 `dry_run` previews; dry run on request: 4 `dry_run`. Graph received
+    nothing.
+  - `notify` with leave mode on and auto-send off: 4 drafts (`POST /users/{sender}/messages`), 0 `sendMail`.
+  - Auto-send on but the window starting tomorrow: mode `leave_draft`, 4 `skipped_cooldown` (draft cooldown),
+    0 `sendMail`.
+  - All three locks: 4 `sendMail`, each with the prefix, CC and Reply-To the backup, the
+    `X-Delivery-Governance` header, a plain-text body and `saveToSentItems`. A second run: 4 `skipped_cooldown`.
+  - `GET /api/notifications` returned all 25 audit rows with the right mode and status; the container logs
+    contained no secret or token.
+  - A notifier cron set two minutes ahead fired inside the container and recorded a `notifier` run.
+- [x] The verification commands above with the shipped config: `/health` returns 200 (schema v5, `calibration`,
+  scheduler off). `POST /api/notify/run?dry_run=true` returns 409 "No ADO snapshot yet", as it should with no ADO
+  connected; `check-config` reports `Outlook: dry run only (graph.enabled is false)` and `Schedule: off`.
+- [x] Rendered in Chromium (Playwright) in light and dark, and at 420px wide: the Notifications tab shows the
+  locks, Outlook and schedule, KPIs and the audit with expandable messages; no console errors and no horizontal
+  page overflow.
+- [ ] Draft and send against a real Microsoft 365 tenant (manual): register the app, scope it with an application
+  access policy, run in `leave_draft` for a day, then review the drafts before enabling auto-send.
 
 ---
 

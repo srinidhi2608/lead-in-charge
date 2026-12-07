@@ -83,7 +83,7 @@
     .js [role="tabpanel"]:not(.is-active) { display: none; }
 
     .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
-    @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+    @media (max-width: 1000px) { .cols { grid-template-columns: minmax(0, 1fr); } }
     .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
             margin-bottom: 16px; }
     .card h2 { font-size: 15px; margin: 0; font-weight: 650; }
@@ -172,6 +172,13 @@
     .tag { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 700; letter-spacing: .02em; }
     .note { font-size: 12px; color: var(--ink-2); display: flex; align-items: center; gap: 4px; }
     .field { font-size: 12px; color: var(--ink-2); }
+    .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; font-size: 13px; }
+    .kv dt { color: var(--ink-2); }
+    .kv dd { margin: 0; overflow-wrap: anywhere; }
+    .lock-state { font-weight: 600; }
+    pre.msg { white-space: pre-wrap; word-break: break-word; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+              background: var(--chip); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; margin: 6px 0 0; max-width: 72ch; }
+    details > summary { cursor: pointer; color: var(--link); font-size: 12.5px; }
     .role-chip { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 4px; background: var(--chip); }
     .no-rows { padding: 14px 16px; color: var(--ink-2); }
     .rep + .rep { margin-top: 4px; }
@@ -234,6 +241,10 @@
     <button type="button" class="btn secondary" data-action="/api/ingest/circleback{% if snapshot_date %} /api/drift/evaluate{% endif %}"
             data-steps="{{ 'Polling Circleback and reconciling standups' if standups.mode == 'api_poll' else 'Reconciling pending standups' }}|Evaluating drift">Ingest standups</button>
     {% endif %}
+    {% if snapshot_date %}
+    <button type="button" class="btn secondary" data-action="/api/notify/run?dry_run=true"
+            data-steps="Running the notifier as a dry run">Notifier dry run</button>
+    {% endif %}
     <span id="action-status" class="status" role="status" aria-live="polite"></span>
     {% if has_digest %}
     <span class="links">Latest digest:
@@ -277,6 +288,7 @@
     <button type="button" role="tab" id="tab-team" data-tab="team" aria-controls="panel-team" aria-selected="false" tabindex="-1">Team<span class="n">{{ view.members|length }}</span></button>
     <button type="button" role="tab" id="tab-drift" data-tab="drift" aria-controls="panel-drift" aria-selected="false" tabindex="-1">Drift &amp; changes<span class="n">{{ view.alerts|length }}</span></button>
     <button type="button" role="tab" id="tab-standups" data-tab="standups" aria-controls="panel-standups" aria-selected="false" tabindex="-1">Standups<span class="n">{{ standups.rows|length }}</span></button>
+    <button type="button" role="tab" id="tab-notifications" data-tab="notifications" aria-controls="panel-notifications" aria-selected="false" tabindex="-1">Notifications<span class="n">{{ notices.rows|length }}</span></button>
   </nav>
 
   {# ============================================================== Overview #}
@@ -627,6 +639,87 @@
       </div>
     </div>
     {% endif %}
+  </section>
+
+  {# ============================================================== Notifications #}
+  {% set nt = notices %}
+  <section id="panel-notifications" role="tabpanel" aria-labelledby="tab-notifications">
+    {% if nt.last_run and nt.last_run.status == 'failed' %}
+      <div class="notice st-critical" role="alert">{{ icon('critical') }}<div class="grow">Last notifier run failed at {{ nt.last_run.finished_at }}: {{ nt.last_run.error }}</div></div>
+    {% endif %}
+    {% if nt.mode.key == 'leave_send' %}
+      <div class="notice st-critical">{{ icon('critical') }}<div class="grow"><b>Automatic sending is ON.</b> Check-ins go to flagged members with the subject prefix <code>[Automated Delivery Check-in | Lead OOO]</code>, an automated-message disclosure, and {{ nt.mode.backup }} in CC.</div></div>
+    {% endif %}
+    <div class="cols">
+      <div class="card">
+        <h2>Email safety</h2>
+        <p class="subtitle">{{ nt.mode.label }}. Mail is sent only when all three locks below are on; otherwise check-ins are Outlook drafts or dry-run previews.</p>
+        <dl class="kv">
+          <dt>Lock 1 · Leave mode</dt><dd><span class="lock-state">{{ 'On' if nt.mode.locks.leave_enabled else 'Off' }}</span> <span class="field">lead_governance.leave_mode.enabled</span></dd>
+          <dt>Lock 2 · Auto-send</dt><dd><span class="lock-state">{{ 'On' if nt.mode.locks.auto_send else 'Off' }}</span> <span class="field">leave_mode.auto_send_outlook</span></dd>
+          <dt>Lock 3 · Leave window</dt><dd><span class="lock-state">{{ 'Today is inside' if nt.mode.locks.in_window else ('Today is outside' if nt.mode.locks.start_date else 'No window set') }}</span>
+            <span class="field">{% if nt.mode.locks.start_date %}{{ nt.mode.locks.start_date }} to {{ nt.mode.locks.end_date }} · {% endif %}today {{ nt.mode.locks.today }} ({{ cfg.lead.timezone }})</span></dd>
+          <dt>Acting backup</dt><dd>{{ nt.mode.backup or 'not set' }} <span class="field">always CC'd{% if nt.notifier.reply_to_backup %}; replies go to them{% endif %}</span></dd>
+          <dt>Result</dt><dd>{% if nt.mode.send_allowed %}<span class="sev st-critical">{{ icon('critical') }}Sending allowed</span>{% else %}<span class="lock-state">Sending blocked</span><div class="field">{{ nt.mode.blocking_reasons|join('; ') }}</div>{% endif %}</dd>
+        </dl>
+      </div>
+      <div class="card">
+        <h2>Outlook and schedule</h2>
+        <p class="subtitle">Microsoft Graph credentials come from <code>.env</code>; without them every check-in is a dry run.</p>
+        <dl class="kv">
+          <dt>Outlook</dt><dd>{% if nt.graph.usable %}<span class="sev st-good">{{ icon('good') }}Ready</span> <span class="field">{{ 'delegated token' if nt.graph.auth_mode == 'delegated' else 'app-only (client credentials)' }}</span>{% else %}<span class="lock-state">Dry run only</span><div class="field">{{ nt.graph.reason }}</div>{% endif %}</dd>
+          <dt>Sender mailbox</dt><dd>{{ nt.graph.mailbox }}</dd>
+          <dt>Schedule</dt><dd>{% if nt.schedule.enabled %}{{ 'Running' if nt.schedule.running else 'Enabled (not running)' }} <span class="field">{{ nt.schedule.timezone }}</span>{% else %}Off <span class="field">schedule.enabled: false; use the buttons or <code>python -m app.cli run-daily</code></span>{% endif %}</dd>
+          {% for j in nt.schedule.jobs %}<dt class="field">{{ j.label }}</dt><dd><code>{{ j.cron }}</code>{% if j.next_run %} <span class="field">next {{ j.next_run }}</span>{% endif %}{% if j.skipped %} <span class="field">skipped while Circleback is off</span>{% endif %}</dd>{% endfor %}
+          <dt>Check-in rules</dt><dd>{{ nt.notifier.alert_types|join(', ')|replace('_', ' ') }} · {{ nt.notifier.min_severity }} severity and up · at most {{ nt.notifier.max_items_per_message }} items per message</dd>
+          <dt>Cooldowns</dt><dd>Sends {{ '%g'|format(nt.notifier.cooldown_hours_per_member) }}h · drafts {{ '%g'|format(nt.notifier.draft_cooldown_hours) }}h per member <span class="field">· ADO data at most {{ nt.notifier.max_snapshot_age_days }} day{{ '' if nt.notifier.max_snapshot_age_days == 1 else 's' }} old</span></dd>
+        </dl>
+      </div>
+    </div>
+    <section class="kpis" aria-label="Notification figures">
+      {% for k in nt.kpis %}
+      <div class="kpi{% if k.status %} st-{{ k.status }}{% endif %}">
+        <div class="label">{% if k.status %}{{ icon(k.status) }}{% endif %}{{ k.label }}</div>
+        <div class="value">{{ k.value }}</div>
+        <div class="sub">{{ k.sub }}</div>
+      </div>
+      {% endfor %}
+    </section>
+    <div class="card flush">
+      <div class="head"><h2>Notification audit</h2>
+        <p class="subtitle">Every notifier decision, newest first (last {{ nt.limit }}): digests saved, previews, drafts, sends, cooldown skips, blocks and failures. Cooldowns are counted from these rows.</p></div>
+      {% if nt.rows %}
+      <div class="filters" data-filters="notifications-table" data-hash="notifications" role="search" aria-label="Filter notifications">
+        <input type="search" data-filter="q" data-match="text" placeholder="Search recipient, subject, reason…" aria-label="Search notifications">
+        <select data-filter="status" aria-label="Status"><option value="">Any status</option>
+          {% for key, label in nt.filters.statuses %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+        <select data-filter="recipient" aria-label="Recipient"><option value="">All recipients</option>
+          {% for key, name in nt.filters.recipients %}<option value="{{ key }}">{{ name }}</option>{% endfor %}</select>
+        <button type="button" class="btn secondary" data-reset>Reset</button>
+        <span class="count" data-count aria-live="polite"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data sortable" id="notifications-table">
+          <thead><tr>{{ sort_th('When') }}{{ sort_th('Recipient') }}{{ sort_th('Mode') }}{{ sort_th('Status') }}<th>Message</th><th>Reason</th></tr></thead>
+          <tbody>
+          {% for n in nt.rows %}
+            <tr data-q="{{ n.search }}" data-status="{{ n.status_key }}" data-recipient="{{ n.recipient_email }}">
+              <td data-sort="{{ n.created_at }} {{ n.id }}">{{ n.when }}<div class="field">snapshot {{ n.snapshot_date }}</div></td>
+              <td data-sort="{{ n.recipient_name }}">{{ n.recipient_name }}<div class="field">{{ n.recipient_email }}{% if n.cc %} · cc {{ n.cc|join(', ') }}{% endif %}</div></td>
+              <td data-sort="{{ n.mode }}">{{ n.mode_label }}</td>
+              <td data-sort="{{ n.status_key }}">{% if n.status %}<span class="sev st-{{ n.status }}">{{ icon(n.status) }}{{ n.status_label }}</span>{% else %}<span class="lock-state">{{ n.status_label }}</span>{% endif %}</td>
+              <td>{{ n.subject }}<details><summary>Show message ({{ n.alert_ids|length }} alert{{ '' if n.alert_ids|length == 1 else 's' }})</summary><pre class="msg">{{ n.body }}</pre></details></td>
+              <td>{% if n.reason %}<span class="field">{{ n.reason }}</span>{% else %}<span class="muted">–</span>{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="no-rows" id="notifications-table-empty" hidden>No notifications match these filters.</div>
+      {% else %}
+      <div class="no-rows">No notifications yet. Click <b>Notifier dry run</b> to preview the check-ins the current alerts would produce; nothing is emailed.</div>
+      {% endif %}
+    </div>
   </section>
   {% endif %}
 </main>

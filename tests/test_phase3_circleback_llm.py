@@ -967,7 +967,7 @@ def test_migration_from_phase2_schema_keeps_alerts(tmp_path: Path) -> None:
         conn.execute("PRAGMA user_version = 3")
         conn.execute("INSERT INTO drift_alerts (snapshot_date, alert_type, severity, summary, details_json, "
                      "created_at, updated_at) VALUES (?, 'stall', 'high', 's', '{}', 'x', 'x')", (MON,))
-    assert db.init_db(path) == db.LATEST_SCHEMA_VERSION == 4
+    assert db.init_db(path) == db.LATEST_SCHEMA_VERSION >= 4
     with db.session(path) as conn:
         assert len(db.list_drift_alerts(conn, MON)) == 1
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -1015,5 +1015,6 @@ def test_dashboard_tab_panels_are_siblings(team_snapshot: Path, config_dict: dic
     with _app(cfg_cb(config_dict), team_snapshot) as client:
         parser = Panels()
         parser.feed(client.get("/").text)
-    assert parser.seen == ["panel-overview", "panel-items", "panel-team", "panel-drift", "panel-standups"]
+    assert parser.seen == ["panel-overview", "panel-items", "panel-team", "panel-drift", "panel-standups",
+                           "panel-notifications"]
     assert parser.nested == [] and parser.stack == []

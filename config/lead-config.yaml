@@ -109,21 +109,53 @@ thresholds:                              # Phase 2–4 (working days = Mon–Fri
   cooldown_hours_per_member: 48
   holidays: []                           # e.g. ["2026-12-25", "2027-01-01"]
 
-lead_governance:                         # Phase 4: dual-lock email safety
+# Phase 4: the notifier. Three modes, decided every run from leave_mode (lead timezone):
+#   calibration  leave_mode.enabled: false → the Lead Digest is saved; members are NEVER emailed
+#                (optional dry-run previews show what a check-in would say).
+#   leave_draft  enabled, but auto_send_outlook is false or today is outside [start_date, end_date]
+#                → check-ins are saved as Outlook DRAFTS in the sender mailbox, never sent.
+#   leave_send   enabled + auto_send_outlook + today inside the window (all three locks)
+#                → check-ins are sent, with the acting backup always in CC.
+# Every check-in starts with the fixed subject "[Automated Delivery Check-in | Lead OOO]" (a code
+# constant, not configurable) and says it is automated. Without Graph credentials, everything is a dry run.
+lead_governance:
   leave_mode:
     enabled: false                       # lock 1
     start_date: null                     # e.g. "2027-01-04" (inclusive, lead timezone)
     end_date: null                       # e.g. "2027-01-15" (inclusive)
     auto_send_outlook: false             # lock 2: false → Outlook Drafts only
-    acting_backup_email: null            # always CC'd on automated check-ins (required when enabled)
+    acting_backup_email: null            # always CC'd on check-ins (required when enabled)
+  notifier:
+    alert_types:                         # which alerts produce member check-ins
+      - stall
+      - deadline_risk
+      - wip_inflation
+      - focus_deviation                  # Phase 3 (needs Circleback)
+      - silent_slippage                  # Phase 3 (needs Circleback)
+    min_severity: medium                 # low | medium | high
+    max_items_per_message: 10            # extra items are summarised as "... and N more"
+    draft_cooldown_hours: 24             # no second draft for a member within this time
+    max_snapshot_age_days: 1             # never draft/send from ADO data older than this (days)
+    calibration_previews: true           # calibration mode records dry-run previews (never emails)
+    reply_to_backup: true                # replies go to acting_backup_email
+    cc_lead: false                       # also CC lead.email (the backup is always CC'd)
+    include_work_item_links: true        # add the ADO link under each item
+  # The per-member SEND cooldown is thresholds.cooldown_hours_per_member (default 48h).
 
-graph:                                   # Phase 4: Microsoft Graph (credentials in .env)
-  enabled: false                         # false or missing creds → dry-run audit only
-  sender_mailbox: null                   # default: lead.email (a shared mailbox is recommended)
+graph:                                   # Microsoft Graph / Outlook (credentials only in .env)
+  enabled: false                         # false or missing credentials → dry-run audit only
+  sender_mailbox: null                   # app-only auth: the mailbox drafts/sends use; default lead.email
+                                         # (a shared mailbox is recommended). Delegated tokens use /me.
+  save_to_sent_items: true
+  # authority: "https://login.microsoftonline.com"   # national clouds: e.g. https://login.microsoftonline.us
+  # base_url: "https://graph.microsoft.com/v1.0"     # national clouds: e.g. https://graph.microsoft.us/v1.0
 
-schedule:                                # Phase 4: APScheduler (lead timezone; weekday NAMES required)
+# In-process scheduler (APScheduler, lead timezone). Weekday NAMES are required in the last field
+# ("mon-fri", not "1-5"). Set a single cron to null to leave that job out. Off by default: use the
+# dashboard buttons or `python -m app.cli run-daily` (e.g. from your own cron) instead.
+schedule:
   enabled: false
   ado_sync_cron: "30 8 * * mon-fri"
-  circleback_ingest_cron: "40 8 * * mon-fri"
+  circleback_ingest_cron: "40 8 * * mon-fri"   # skipped while circleback.enabled is false
   drift_eval_cron: "50 8 * * mon-fri"
   notifier_cron: "0 9 * * mon-fri"

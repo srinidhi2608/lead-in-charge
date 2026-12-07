@@ -46,6 +46,9 @@ PROVIDER_KEY_ENV: dict[str, str] = {
 }
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Alert types the notifier can turn into member check-ins (Phase 2 deterministic + Phase 3 standup alerts).
+NOTIFIABLE_ALERT_TYPES = ("stall", "deadline_risk", "wip_inflation", "focus_deviation", "silent_slippage")
+NotifiableAlertType = Literal["stall", "deadline_risk", "wip_inflation", "focus_deviation", "silent_slippage"]
 _CRON_FIELDS = 5
 
 
@@ -66,7 +69,9 @@ def validate_crontab(expr: str) -> str:
     APScheduler numbers weekdays 0=Monday (unlike standard cron's 0=Sunday), so numeric
     day-of-week values silently shift by one day. We therefore require weekday *names*.
     """
-    from apscheduler.triggers.cron import CronTrigger  # local import keeps config import light
+    from apscheduler.triggers.cron import (
+        CronTrigger,  # local import keeps config import light
+    )
 
     fields = expr.split()
     if len(fields) != _CRON_FIELDS:
@@ -254,31 +259,73 @@ class LeaveModeConfig(_StrictModel):
         )
 
 
+class NotifierConfig(_StrictModel):
+    """What turns into a member check-in, and how often. The subject prefix is NOT configurable."""
+
+    alert_types: list[NotifiableAlertType] = Field(default_factory=lambda: list(NOTIFIABLE_ALERT_TYPES), min_length=1)
+    min_severity: Literal["low", "medium", "high"] = "medium"
+    max_items_per_message: int = Field(10, ge=1, le=50)
+    draft_cooldown_hours: float = Field(24.0, ge=1.0)
+    max_snapshot_age_days: int = Field(1, ge=0, le=7)  # older ADO data never produces member messages
+    calibration_previews: bool = True  # calibration mode records dry-run previews (never emails members)
+    reply_to_backup: bool = True  # replies go to leave_mode.acting_backup_email
+    cc_lead: bool = False  # also CC lead.email on check-ins (the acting backup is always CC'd)
+    include_work_item_links: bool = True
+
+    @field_validator("alert_types")
+    @classmethod
+    def _unique_types(cls, v: list[str]) -> list[str]:
+        return list(dict.fromkeys(v))
+
+
 class LeadGovernanceConfig(_StrictModel):
     leave_mode: LeaveModeConfig = Field(default_factory=LeaveModeConfig)
+    notifier: NotifierConfig = Field(default_factory=NotifierConfig)
 
 
 class GraphConfig(_StrictModel):
     enabled: bool = False
     sender_mailbox: str | None = None
+    authority: str = "https://login.microsoftonline.com"  # national clouds: e.g. login.microsoftonline.us
+    base_url: str = "https://graph.microsoft.com/v1.0"  # national clouds: e.g. graph.microsoft.us/v1.0
+    save_to_sent_items: bool = True
 
     @field_validator("sender_mailbox")
     @classmethod
     def _sender(cls, v: str | None) -> str | None:
         return None if v in (None, "") else _valid_email(v, "graph.sender_mailbox")
 
+    @field_validator("authority", "base_url")
+    @classmethod
+    def _https(cls, v: str) -> str:
+        if not v.startswith("https://"):
+            raise ValueError("Microsoft Graph endpoints must use https://")
+        return v.rstrip("/")
+
 
 class ScheduleConfig(_StrictModel):
+    """Cron times in lead.timezone. Set a job's cron to null to leave that job out of the schedule."""
+
     enabled: bool = False
-    ado_sync_cron: str = "30 8 * * mon-fri"
-    circleback_ingest_cron: str = "40 8 * * mon-fri"
-    drift_eval_cron: str = "50 8 * * mon-fri"
-    notifier_cron: str = "0 9 * * mon-fri"
+    ado_sync_cron: str | None = "30 8 * * mon-fri"
+    circleback_ingest_cron: str | None = "40 8 * * mon-fri"
+    drift_eval_cron: str | None = "50 8 * * mon-fri"
+    notifier_cron: str | None = "0 9 * * mon-fri"
 
     @field_validator("ado_sync_cron", "circleback_ingest_cron", "drift_eval_cron", "notifier_cron")
     @classmethod
-    def _cron(cls, v: str) -> str:
-        return validate_crontab(v)
+    def _cron(cls, v: str | None) -> str | None:
+        return None if v in (None, "") else validate_crontab(v)
+
+    def jobs(self) -> dict[str, str]:
+        """``job id → cron`` for every job with a cron (order = daily pipeline order)."""
+        crons = {
+            "ado_sync": self.ado_sync_cron,
+            "circleback_ingest": self.circleback_ingest_cron,
+            "drift_eval": self.drift_eval_cron,
+            "notifier": self.notifier_cron,
+        }
+        return {job: cron for job, cron in crons.items() if cron}
 
 
 class AppConfig(_StrictModel):

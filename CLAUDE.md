@@ -19,6 +19,8 @@ python -m app.cli init-db                          # create/migrate data/pulse_h
 python -m app.cli sync-ado                         # one-off ADO sync (Phase 1)
 python -m app.cli evaluate-drift [--date D] [--markdown]  # drift alerts + daily digest (Phase 2)
 python -m app.cli ingest-circleback [--file F.json]... [--force]  # standups → LLM reconciliation (Phase 3)
+python -m app.cli notify [--dry-run]               # digest + member check-ins for the current mode (Phase 4)
+python -m app.cli run-daily [--dry-run]            # sync → standups → drift → notifier, in order (Phase 4)
 python -m app.cli check-config                     # validate YAML (exit 1 on any guardrail violation)
 python -m app.cli check-tls                        # diagnose HTTPS trust (corporate proxy / antivirus)
 ```
@@ -95,7 +97,14 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
 - Alerts for a snapshot are upserted per pipeline (`db.upsert_drift_alerts(..., alert_types=...)`). A pipeline
   never deletes another pipeline's alert types. The reconciler owns `focus_deviation` and `silent_slippage`;
   the drift engine only reads them into the digest.
+- The notifier (`app/services/notifier.py`) owns `notification_audit`; every decision, including cooldown skips,
+  blocks and failures, gets one audit row. Never call Microsoft Graph while a SQLite transaction is open. A
+  `SendPermit` comes only from `issue_send_permit()`, and `GraphClient.send_mail()` re-checks the three locks
+  itself: never add a send path that bypasses either check. `governance_mode()` is the single source of the mode.
+- The scheduler is built only when `schedule.enabled`, started and stopped in the app lifespan, and runs the same
+  service functions as the CLI and the routes. A `null` cron leaves that job out.
 - The dashboard is published on `127.0.0.1` only by default, because it shows
-  team data and has trigger buttons.
+  team data and has trigger buttons. State-changing routes refuse cross-site browser requests (403); keep new
+  POST routes behind that middleware (only `/api/webhooks/` is exempt, because it verifies its own signature).
 - Work one phase at a time as `PLAN.md` describes. Tick a checkbox only after
   that phase's verification commands pass.

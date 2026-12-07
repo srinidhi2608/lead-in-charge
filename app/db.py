@@ -174,6 +174,31 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "CREATE INDEX ix_recon_member ON standup_reconciliations (member_email, meeting_date)",
         "CREATE INDEX ix_recon_snapshot ON standup_reconciliations (snapshot_date)",
     ),
+    # 5: Phase 4, audit of every notifier decision: digests saved, previews, drafts, sends and refusals.
+    #    Cooldowns are computed from these rows ('sent' for sends, 'drafted' for drafts).
+    (
+        """
+        CREATE TABLE notification_audit (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id            INTEGER,
+            created_at        TEXT NOT NULL,
+            snapshot_date     TEXT,
+            notification_type TEXT NOT NULL CHECK (notification_type IN ('member_checkin', 'lead_digest')),
+            mode              TEXT NOT NULL CHECK (mode IN ('calibration', 'leave_draft', 'leave_send', 'dry_run')),
+            recipient_email   TEXT NOT NULL,
+            cc_json           TEXT NOT NULL,
+            subject           TEXT NOT NULL,
+            body              TEXT NOT NULL,
+            graph_message_id  TEXT,
+            status            TEXT NOT NULL CHECK (status IN ('saved', 'dry_run', 'drafted', 'sent', 'blocked',
+                                                              'skipped', 'skipped_cooldown', 'failed')),
+            reason            TEXT,
+            alert_ids_json    TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX ix_notify_recipient ON notification_audit (recipient_email, status, created_at)",
+        "CREATE INDEX ix_notify_created ON notification_audit (created_at)",
+    ),
 )
 
 LATEST_SCHEMA_VERSION = len(MIGRATIONS)
@@ -741,3 +766,66 @@ def item_progress_rows(
     for r in rows:
         result.setdefault(r["work_item_id"], []).append(dict(r))
     return result
+
+
+# --------------------------------------------------------------------------- notifications (Phase 4)
+
+AUDIT_STATUSES = ("saved", "dry_run", "drafted", "sent", "blocked", "skipped", "skipped_cooldown", "failed")
+
+
+def insert_notification(conn: sqlite3.Connection, row: Mapping[str, Any]) -> int:
+    cur = conn.execute(
+        "INSERT INTO notification_audit (run_id, created_at, snapshot_date, notification_type, mode, recipient_email, "
+        "cc_json, subject, body, graph_message_id, status, reason, alert_ids_json) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            row.get("run_id"), row["created_at"], row.get("snapshot_date"), row["notification_type"], row["mode"],
+            row["recipient_email"].lower(), json.dumps(list(row.get("cc") or [])), row["subject"], row["body"],
+            row.get("graph_message_id"), row["status"], row.get("reason"),
+            json.dumps(sorted(row.get("alert_ids") or [])),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def _notification_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["cc"] = json.loads(item.pop("cc_json"))
+    item["alert_ids"] = json.loads(item.pop("alert_ids_json"))
+    return item
+
+
+def last_notification_at(conn: sqlite3.Connection, recipient_email: str, status: str) -> str | None:
+    """When ``recipient_email`` last had a notification with ``status`` (drives the cooldowns)."""
+    row = conn.execute(
+        "SELECT MAX(created_at) FROM notification_audit WHERE recipient_email = ? AND status = ? "
+        "AND notification_type = 'member_checkin'",
+        (recipient_email.lower(), status),
+    ).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def digest_saved(conn: sqlite3.Connection, snapshot_date: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM notification_audit WHERE notification_type = 'lead_digest' AND status = 'saved' "
+        "AND snapshot_date = ? LIMIT 1",
+        (snapshot_date,),
+    ).fetchone()
+    return row is not None
+
+
+def list_notifications(
+    conn: sqlite3.Connection, *, limit: int = 200, status: str | None = None, recipient_email: str | None = None,
+) -> list[dict[str, Any]]:
+    """Newest first."""
+    sql, params = "SELECT * FROM notification_audit WHERE 1 = 1", []
+    if status:
+        sql += " AND status = ?"
+        params.append(status)
+    if recipient_email:
+        sql += " AND recipient_email = ?"
+        params.append(recipient_email.lower())
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    params.append(limit)
+    return [_notification_row(r) for r in conn.execute(sql, params)]
+

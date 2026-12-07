@@ -1,8 +1,8 @@
-"""FastAPI application: health, ADO sync, drift evaluation, digest, Circleback ingestion and the dashboard.
+"""FastAPI application: health, ADO sync, drift, digest, Circleback, the notifier, the scheduler and the dashboard.
 
 Startup is fail-closed: an invalid ``lead-config.yaml`` (e.g. an online LLM provider without
 ``llm.allow_external_api: true``) raises during lifespan and the server refuses to start.
-Run with a single uvicorn worker (APScheduler runs in-process from Phase 4).
+Run with a single uvicorn worker: the APScheduler ``BackgroundScheduler`` runs in-process.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -31,12 +32,20 @@ from app.clients.circleback_client import (
     CirclebackPayloadError,
     verify_signature,
 )
+from app.clients.graph_client import GraphConfigurationError, GraphError, graph_status
 from app.clients.llm_client import ExternalLLMNotAllowedError, LLMConfigurationError
 from app.clients.tls import default_ssl_context, extra_ca_location, find_extra_ca_files
 from app.config import AppConfig, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services import dashboard
 from app.services.delta_engine import RUN_TYPE as DRIFT_RUN_TYPE
 from app.services.delta_engine import NoSnapshotError, evaluate_drift, workitem_base_url
+from app.services.notifier import (
+    NotEvaluatedError,
+    NotifierAlreadyRunning,
+    governance_mode,
+    run_notifier,
+)
+from app.services.scheduler import build_scheduler, describe_schedule
 from app.services.standup_ingest import (
     CirclebackDisabledError,
     IngestAlreadyRunning,
@@ -50,33 +59,54 @@ logger = logging.getLogger(__name__)
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
 
-@dataclass(frozen=True)
+@dataclass
 class AppContext:
     config: AppConfig
     secrets: Secrets
     db_path: str
+    scheduler: Any = None  # BackgroundScheduler when schedule.enabled
 
 
 def _ctx(request: Request) -> AppContext:
     return request.app.state.ctx
 
 
-def governance_mode(cfg: AppConfig, today: Any) -> dict[str, Any]:
-    """Human-readable notifier mode (display only; enforcement lives in the notifier, Phase 4)."""
-    leave = cfg.lead_governance.leave_mode
-    if not leave.enabled:
-        return {"key": "calibration", "label": "Calibration (lead digest only)"}
-    in_window = leave.window_contains(today)
-    if leave.auto_send_outlook and in_window:
-        label = "Leave window ACTIVE: transparent auto-send enabled"
-        key = "leave_send"
-    elif in_window:
-        label = "Leave window active: Outlook drafts only"
-        key = "leave_draft"
-    else:
-        label = f"Leave mode configured ({leave.start_date} → {leave.end_date}), outside window: drafts only"
-        key = "leave_draft"
-    return {"key": key, "label": label, "backup": leave.acting_backup_email}
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+WEBHOOK_PREFIX = "/api/webhooks/"
+
+
+def is_cross_site(request: Request) -> bool:
+    """True for a browser request sent by another site (a page the lead has open elsewhere).
+
+    Browsers mark these with ``Sec-Fetch-Site: cross-site`` and an ``Origin`` naming the other
+    site. curl, the CLI and server-to-server callers send neither, so they are unaffected.
+    """
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        return True
+    origin = request.headers.get("origin")
+    if origin is None:
+        return False
+    hosts = {h.strip().lower() for h in (request.headers.get("host"), request.headers.get("x-forwarded-host")) if h}
+    return urlsplit(origin).netloc.lower() not in hosts
+
+
+def _today(cfg: AppConfig) -> date:
+    return datetime.now(UTC).astimezone(cfg.tz).date()
+
+
+def governance_status(ctx: AppContext) -> dict[str, Any]:
+    """Mode, the three send locks, Outlook readiness and the schedule (never secrets)."""
+    cfg = ctx.config
+    opts = cfg.lead_governance.notifier
+    return {
+        "mode": governance_mode(cfg, _today(cfg)).to_dict(),
+        "graph": graph_status(cfg, ctx.secrets),
+        "schedule": describe_schedule(cfg, ctx.scheduler),
+        "notifier": {
+            **opts.model_dump(),
+            "cooldown_hours_per_member": cfg.thresholds.cooldown_hours_per_member,
+        },
+    }
 
 
 def llm_status(cfg: AppConfig) -> dict[str, Any]:
@@ -113,14 +143,35 @@ def create_app(
         path = db_path or runtime.db_path
         default_ssl_context()  # fail fast on an unreadable CA file in ./certs (TLSConfigError)
         version = db.init_db(path)
-        app.state.ctx = AppContext(config=cfg, secrets=secrets or Secrets(), db_path=path)
+        ctx = AppContext(config=cfg, secrets=secrets or Secrets(), db_path=path)
+        ctx.scheduler = build_scheduler(cfg, ctx.secrets, path)
+        app.state.ctx = ctx
+        mode = governance_mode(cfg, _today(cfg))
         logger.info(
-            "Delivery Governance Engine %s started: area=%r llm=%s/%s (%s) schema=v%d",
-            __version__, cfg.ado.area_path, cfg.llm.provider, cfg.llm.model, cfg.llm.mode, version,
+            "Delivery Governance Engine %s started: area=%r llm=%s/%s (%s) schema=v%d mode=%s scheduler=%s",
+            __version__, cfg.ado.area_path, cfg.llm.provider, cfg.llm.model, cfg.llm.mode, version, mode.key,
+            "on" if ctx.scheduler else "off",
         )
-        yield
+        if ctx.scheduler is not None:
+            ctx.scheduler.start()
+            for job in ctx.scheduler.get_jobs():
+                logger.info("Scheduled %s (%s): next run %s", job.id, job.name, job.next_run_time)
+        try:
+            yield
+        finally:
+            if ctx.scheduler is not None and ctx.scheduler.running:
+                ctx.scheduler.shutdown(wait=False)
 
     app = FastAPI(title="Delivery Governance Engine", version=__version__, lifespan=lifespan)
+
+    @app.middleware("http")
+    async def refuse_cross_site_actions(request: Request, call_next: Any) -> Any:
+        # The trigger routes (sync, ingest, evaluate, notify) change state and can send mail when every
+        # lock holds, so a page on another site must not be able to fire them through the lead's browser.
+        if (request.method not in SAFE_METHODS and not request.url.path.startswith(WEBHOOK_PREFIX)
+                and is_cross_site(request)):
+            return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
+        return await call_next(request)
 
     @app.get("/health")
     def health(request: Request) -> JSONResponse:
@@ -139,6 +190,9 @@ def create_app(
             "config_loaded": True,
             "llm": {"provider": ctx.config.llm.provider, "model": ctx.config.llm.model, "mode": ctx.config.llm.mode},
             "tls": {"extra_ca_files": len(find_extra_ca_files(extra_ca_location()))},
+            "governance_mode": governance_mode(ctx.config, _today(ctx.config)).key,
+            "scheduler": {"enabled": ctx.config.schedule.enabled,
+                          "running": bool(ctx.scheduler and ctx.scheduler.running)},
         }
         return JSONResponse(body, status_code=200 if db_status == "ok" else 503)
 
@@ -296,9 +350,40 @@ def create_app(
     @app.get("/api/standups/recent")
     def standups_recent(request: Request, days: int = Query(14, ge=1, le=90)) -> dict[str, Any]:
         ctx = _ctx(request)
-        today = datetime.now(UTC).astimezone(ctx.config.tz).date()
         with db.session(ctx.db_path) as conn:
-            return dashboard.standups_api(conn, ctx.config, today=today, days=days)
+            return dashboard.standups_api(conn, ctx.config, today=_today(ctx.config), days=days)
+
+    @app.post("/api/notify/run")
+    def notify_run(request: Request, dry_run: bool = False) -> Any:
+        """Run the notifier now. Without ``dry_run`` it follows the mode: digest, drafts or (all locks) sends."""
+        ctx = _ctx(request)
+        try:
+            summary = run_notifier(ctx.config, ctx.secrets, ctx.db_path, dry_run=dry_run)
+        except (NotifierAlreadyRunning, NotEvaluatedError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GraphConfigurationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except GraphError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if summary.status == "failed":
+            return JSONResponse({"detail": summary.error, "summary": summary.to_dict()}, status_code=502)
+        return summary.to_dict()
+
+    @app.get("/api/notifications")
+    def notifications(
+        request: Request,
+        limit: int = Query(100, ge=1, le=1000),
+        status: str | None = Query(None, description="saved|dry_run|drafted|sent|blocked|skipped_cooldown|failed"),
+        recipient: str | None = None,
+    ) -> dict[str, Any]:
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            rows = db.list_notifications(conn, limit=limit, status=status, recipient_email=recipient)
+        return {"count": len(rows), "notifications": rows}
+
+    @app.get("/api/governance")
+    def governance(request: Request) -> dict[str, Any]:
+        return governance_status(_ctx(request))
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard_page(request: Request) -> HTMLResponse:
@@ -310,13 +395,14 @@ def create_app(
             view = dashboard.build_view(conn, cfg, snapshot_date) if snapshot_date else None
             runs = db.recent_runs(conn, run_type="ado_sync", limit=1)
             has_digest = db.get_digest(conn) is not None
-            today = datetime.now(UTC).astimezone(cfg.tz).date()
+            today = _today(cfg)
             standups = dashboard.standups_view(conn, cfg, today=today, snapshot_date=snapshot_date)
+            notices = dashboard.notifications_view(conn, cfg, governance_status(ctx))
         context = {
             "version": __version__,
             "cfg": cfg,
             "llm": llm_status(cfg),
-            "mode": governance_mode(cfg, today),
+            "mode": governance_mode(cfg, today).to_dict(),
             "today": today.isoformat(),
             "snapshot_date": snapshot_date,
             "teams": teams,
@@ -325,6 +411,7 @@ def create_app(
             "last_run": runs[0] if runs else None,
             "workitem_url": workitem_base_url(cfg),
             "standups": standups,
+            "notices": notices,
         }
         return TEMPLATES.TemplateResponse(request, "dashboard.html", context)
 
