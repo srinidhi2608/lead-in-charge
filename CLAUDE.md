@@ -21,6 +21,8 @@ python -m app.cli evaluate-drift [--date D] [--markdown]  # drift alerts + daily
 python -m app.cli ingest-circleback [--file F.json]... [--force]  # standups → LLM reconciliation (Phase 3)
 python -m app.cli notify [--dry-run]               # digest + member check-ins for the current mode (Phase 4)
 python -m app.cli run-daily [--dry-run]            # sync → standups → drift → notifier, in order (Phase 4)
+python -m app.cli weekly-report --member EMAIL [--week D] [--format text|csv|json] [--output F]  # weekly summary
+python -m app.cli backup-db [--to F]               # online backup to data/backups/ (never overwrites)
 python -m app.cli check-config                     # validate YAML (exit 1 on any guardrail violation)
 python -m app.cli check-tls                        # diagnose HTTPS trust (corporate proxy / antivirus)
 ```
@@ -101,6 +103,11 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
   blocks and failures, gets one audit row. Never call Microsoft Graph while a SQLite transaction is open. A
   `SendPermit` comes only from `issue_send_permit()`, and `GraphClient.send_mail()` re-checks the three locks
   itself: never add a send path that bypasses either check. `governance_mode()` is the single source of the mode.
+- Weekly member summaries (`app/services/weekly_report.py`) are rebuilt only from stored snapshots and stored
+  standup extractions: no LLM call, no network call and no new table, so the same week always gives the same
+  result. A summary holds only that member's items, standup lines and action items; excluded members have none.
+  CSV/TSV cells go through `excel_safe()` (a leading `= + - @` gets `'`). The engine never emails a summary: the
+  page offers copy, CSV, print and a `mailto:` link for the lead's own mail client.
 - The scheduler is built only when `schedule.enabled`, started and stopped in the app lifespan, and runs the same
   service functions as the CLI and the routes. A `null` cron leaves that job out.
 - The dashboard is published on `127.0.0.1` only by default, because it shows

@@ -15,11 +15,11 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from app import __version__, db
@@ -37,6 +37,7 @@ from app.clients.llm_client import ExternalLLMNotAllowedError, LLMConfigurationE
 from app.clients.tls import default_ssl_context, extra_ca_location, find_extra_ca_files
 from app.config import AppConfig, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services import dashboard
+from app.services import weekly_report as wr
 from app.services.delta_engine import RUN_TYPE as DRIFT_RUN_TYPE
 from app.services.delta_engine import NoSnapshotError, evaluate_drift, workitem_base_url
 from app.services.notifier import (
@@ -117,6 +118,28 @@ def llm_status(cfg: AppConfig) -> dict[str, Any]:
         "allow_external_api": cfg.llm.allow_external_api,
         "redact_emails": cfg.llm.redact_emails,
     }
+
+
+MAILTO_LIMIT = 1900  # keep mailto: links short enough for every mail client
+
+
+def weekly_mailto(report: dict[str, Any], text: str) -> tuple[str, bool]:
+    """A ``mailto:`` link that opens the lead's own mail client (nothing is sent by the engine).
+
+    Returns ``(href, body_included)``; a summary too long for a link leaves a placeholder to paste into.
+    """
+    subject = f"Weekly summary to check: week of {report['week']['label']}"
+    intro = (f"Weekly summary for the week of {report['week']['label']}, generated from Azure DevOps and standup "
+             "notes. Please check it, correct anything missing or wrong, and use it for the activity tracker.\n\n")
+    base = f"mailto:{quote(report['member']['email'], safe='@')}?subject={quote(subject)}&body="
+
+    def body(value: str) -> str:
+        return quote(value.replace("\n", "\r\n"))  # RFC 6068: line breaks are CRLF
+
+    href = base + body(intro + text)
+    if len(href) <= MAILTO_LIMIT:
+        return href, True
+    return base + body(intro + "[Paste the summary here]\n"), False
 
 
 def _reconcile_in_background(ctx: AppContext, meeting_id: str) -> None:
@@ -381,6 +404,64 @@ def create_app(
             rows = db.list_notifications(conn, limit=limit, status=status, recipient_email=recipient)
         return {"count": len(rows), "notifications": rows}
 
+    def _weekly(ctx: AppContext, member: str, week: str | None) -> dict[str, Any]:
+        cfg = ctx.config
+        today = _today(cfg)
+        try:
+            span = wr.Week.parse(week, today)
+            with db.session(ctx.db_path) as conn:
+                return wr.build_weekly_report(conn, cfg, member, span, today=today)
+        except wr.WeekError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid week: {exc}") from exc
+        except wr.UnknownMemberError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/reports/weekly")
+    def weekly_report_api(
+        request: Request,
+        member: str = Query(..., description="The member's email"),
+        week: str | None = Query(None, description="Any day of the week (YYYY-MM-DD); default: this week"),
+        format: Literal["json", "csv", "text"] = "json",  # noqa: A002 (public query parameter name)
+    ) -> Any:
+        """One member's weekly summary, built from stored snapshots and standups (no LLM call)."""
+        report = _weekly(_ctx(request), member, week)
+        if format == "csv":
+            return Response(wr.render_csv(report), media_type="text/csv; charset=utf-8",
+                            headers={"Content-Disposition": f'attachment; filename="{wr.filename(report, "csv")}"'})
+        if format == "text":
+            return PlainTextResponse(wr.render_text(report))
+        return report
+
+    @app.get("/api/reports/weekly/overview")
+    def weekly_overview(request: Request, weeks: int = Query(wr.OVERVIEW_WEEKS, ge=1, le=12)) -> dict[str, Any]:
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            return wr.team_overview(conn, ctx.config, today=_today(ctx.config), weeks=weeks)
+
+    @app.get("/reports/weekly", response_class=HTMLResponse)
+    def weekly_report_page(request: Request, member: str, week: str | None = None) -> HTMLResponse:
+        ctx = _ctx(request)
+        cfg = ctx.config
+        report = _weekly(ctx, member, week)
+        today = _today(cfg)
+        with db.session(ctx.db_path) as conn:
+            members = wr.list_members(conn, cfg)
+            weeks = wr.available_weeks(conn, today)
+        current = wr.Week(date.fromisoformat(report["week"]["start"]))
+        text = wr.render_text(report)
+        mailto, mail_has_body = weekly_mailto(report, text)
+        generated = datetime.fromisoformat(report["generated_at"]).astimezone(cfg.tz)
+        context = {
+            "r": report, "cfg": cfg, "version": __version__, "text": text, "tsv": wr.render_tsv(report),
+            "mailto": mailto, "mail_has_body": mail_has_body, "members": members, "weeks": weeks,
+            "generated": generated.strftime("%Y-%m-%d %H:%M"), "day_label": wr.day_label,
+            "previous": current.previous().iso if any(w.start < current.start for w in weeks) else None,
+            "next": current.next().iso if current.next().start <= today else None,
+            "csv_url": f"/api/reports/weekly?member={quote(report['member']['email'], safe='@')}"
+                       f"&week={current.iso}&format=csv",
+        }
+        return TEMPLATES.TemplateResponse(request, "weekly_report.html", context)
+
     @app.get("/api/governance")
     def governance(request: Request) -> dict[str, Any]:
         return governance_status(_ctx(request))
@@ -398,6 +479,7 @@ def create_app(
             today = _today(cfg)
             standups = dashboard.standups_view(conn, cfg, today=today, snapshot_date=snapshot_date)
             notices = dashboard.notifications_view(conn, cfg, governance_status(ctx))
+            reports = dashboard.weekly_reports_view(conn, cfg, today=today)
         context = {
             "version": __version__,
             "cfg": cfg,
@@ -412,6 +494,7 @@ def create_app(
             "workitem_url": workitem_base_url(cfg),
             "standups": standups,
             "notices": notices,
+            "reports": reports,
         }
         return TEMPLATES.TemplateResponse(request, "dashboard.html", context)
 

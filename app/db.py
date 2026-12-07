@@ -486,6 +486,89 @@ def list_work_items(conn: sqlite3.Connection, snapshot_date: str) -> list[dict[s
 
 
 
+def work_item_rows(conn: sqlite3.Connection, snapshot_dates: Sequence[str]) -> dict[int, list[dict[str, Any]]]:
+    """Every stored row of ``snapshot_dates``, grouped by work item (oldest snapshot first)."""
+    if not snapshot_dates:
+        return {}
+    marks = ", ".join("?" for _ in snapshot_dates)
+    rows = conn.execute(
+        f"SELECT snapshot_date, {', '.join(WORK_ITEM_COLUMNS)} FROM work_item_snapshots "  # noqa: S608
+        f"WHERE snapshot_date IN ({marks}) ORDER BY work_item_id, snapshot_date",
+        tuple(snapshot_dates),
+    )
+    result: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        result.setdefault(r["work_item_id"], []).append(dict(r))
+    return result
+
+
+def latest_item_titles(conn: sqlite3.Connection, work_item_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """The most recently stored title, type and state of each work item."""
+    if not work_item_ids:
+        return {}
+    marks = ", ".join("?" for _ in work_item_ids)
+    rows = conn.execute(
+        "SELECT work_item_id, title, work_item_type, state FROM work_item_snapshots "  # noqa: S608
+        f"WHERE work_item_id IN ({marks}) ORDER BY snapshot_date",
+        tuple(work_item_ids),
+    )
+    return {r["work_item_id"]: dict(r) for r in rows}
+
+
+def member_directory(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Everyone ever on a stored roster or in a stored standup: ``email → {display_name, role, last_seen}``.
+
+    The newest roster row wins, so a renamed member shows their current name. Standup-only emails (no roster
+    row) keep the email as their name.
+    """
+    people: dict[str, dict[str, Any]] = {}
+    rows = conn.execute("SELECT email, display_name, role, snapshot_date FROM roster_snapshots ORDER BY snapshot_date")
+    for r in rows:
+        people[r["email"].lower()] = {"display_name": r["display_name"], "role": r["role"],
+                                      "last_seen": r["snapshot_date"]}
+    for r in conn.execute("SELECT DISTINCT member_email FROM standup_reconciliations"):
+        people.setdefault(r["member_email"].lower(), {"display_name": r["member_email"], "role": "Member",
+                                                      "last_seen": None})
+    return people
+
+
+def first_data_date(conn: sqlite3.Connection) -> str | None:
+    """The earliest day with a successful ADO snapshot or a stored meeting."""
+    row = conn.execute(
+        "SELECT MIN(d) FROM (SELECT MIN(snapshot_date) AS d FROM sync_runs WHERE run_type = 'ado_sync' "
+        "AND status = 'success' UNION ALL SELECT MIN(meeting_date) FROM circleback_meetings)"
+    ).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def backup(db_path: str | Path, target: str | Path) -> Path:
+    """Copy the database to ``target`` with SQLite's online backup (consistent while the app is running)."""
+    source_path, target_path = Path(db_path), Path(target)
+    if not source_path.is_file():
+        raise DatabaseError(f"No database at {source_path}: nothing to back up.")
+    if target_path.exists():
+        raise DatabaseError(f"{target_path} already exists; choose another file name.")
+    # A backup holds team data: a folder this creates, and the file, are private to the owner whatever the umask.
+    if not target_path.parent.exists():
+        target_path.parent.mkdir(parents=True)
+        target_path.parent.chmod(0o700)
+    target_path.touch(mode=0o600, exist_ok=False)
+    target_path.chmod(0o600)
+    source = connect(source_path)
+    try:
+        destination = sqlite3.connect(str(target_path))
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+    except BaseException:
+        target_path.unlink(missing_ok=True)  # never leave a partial backup that looks complete
+        raise
+    finally:
+        source.close()
+    return target_path
+
+
 def work_item_history(conn: sqlite3.Connection, snapshot_date: str) -> dict[int, list[dict[str, Any]]]:
     """Progress-relevant snapshot rows (oldest first, up to ``snapshot_date``) of that day's items."""
     rows = conn.execute(

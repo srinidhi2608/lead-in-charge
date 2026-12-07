@@ -18,6 +18,7 @@ from app import db
 from app.config import AppConfig
 from app.services import delta_engine as de
 from app.services import reconciler as rc
+from app.services import weekly_report as wr
 from app.services.notifier import RUN_TYPE as NOTIFIER_RUN_TYPE
 from app.services.standup_ingest import RUN_TYPE as INGEST_RUN_TYPE
 from app.services.sync_service import RUN_TYPE as SYNC_RUN_TYPE
@@ -530,3 +531,20 @@ def notifications_view(
         },
     }
 
+
+
+def weekly_reports_view(conn: sqlite3.Connection, cfg: AppConfig, *, today: date) -> dict[str, Any]:
+    """The Weekly reports tab: the member and week pickers and the team-at-a-glance grid."""
+    weeks = wr.available_weeks(conn, today)
+    # Early in the week, the lead is most likely writing up the week that just ended.
+    default = weeks[1] if today.weekday() < 2 and len(weeks) > 1 else weeks[0]
+    members = wr.list_members(conn, cfg)
+    return {
+        "members": members,
+        "current": [m for m in members if m["current"]],
+        "former": [m for m in members if not m["current"]],
+        "weeks": [{"iso": w.iso, "label": w.label, "this_week": i == 0} for i, w in enumerate(weeks)],
+        "default_week": default.iso,
+        "overview": wr.team_overview(conn, cfg, today=today),
+        "circleback_enabled": cfg.circleback.enabled,
+    }

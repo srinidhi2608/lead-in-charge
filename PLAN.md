@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑
 
 ---
 
@@ -588,6 +588,82 @@ curl -fsS -X POST http://127.0.0.1:8080/api/notify/run?dry_run=true && docker co
   page overflow.
 - [ ] Draft and send against a real Microsoft 365 tenant (manual): register the app, scope it with an application
   access policy, run in `leave_draft` for a day, then review the drafts before enabling auto-send.
+
+## Weekly member summaries (requested after Phase 4)
+
+Goal: the lead generates a per-person weekly summary from what is already stored, sends it to that person to check,
+and the person pastes it into the activity tracker their people manager reads. It is a separate **Weekly reports**
+tab, not part of the notifier: the notifier is about automated email during leave, while this is a document the
+lead hands over by hand.
+
+- [x] **Service** `app/services/weekly_report.py`, built only from stored data (no LLM, no network, no migration):
+  - The week runs Monday to Sunday in `lead.timezone` and is compared with the last snapshot before Monday. A
+    future week is refused.
+  - Per work item: completed (resolved, or closed / moved off the board), in progress (a state or effort change),
+    reported in standups only, reassigned, or no progress recorded. Each comes with the state and remaining work at
+    the start and end of the week, and the hours logged (the increase in Completed Work).
+  - From the member's own standup extractions: item updates, unplanned work and blockers, merged across days. Their
+    follow-ups come from the meeting's action items, matched to them by email or name.
+  - Dated activity rows in the column order of an activity sheet, totals, and notes on what the data cannot show.
+  - Members come from the stored roster plus standup extractions (earlier members stay selectable);
+    `ado.exclude_emails` is honoured.
+- [x] **Report page** `GET /reports/weekly?member=&week=` (standalone and printable): KPI tiles, work items,
+  unplanned / blockers / follow-ups, daily activity, items with no progress, and how it was built. Actions:
+  **Copy rows for Excel** (TSV), **Copy as text**, **Download CSV**, **Email to …** (a `mailto:` link for the lead's
+  own mail client, with a paste placeholder when the text is too long for a link), **Print**. A member/week switcher
+  and previous/next links.
+- [x] **Dashboard tab** *Weekly reports*: a member and week picker (on Monday and Tuesday it defaults to last week)
+  and *Team at a glance*, a four-week grid whose cells open the summary.
+- [x] **API and CLI**: `GET /api/reports/weekly?format=json|csv|text`, `GET /api/reports/weekly/overview`,
+  `weekly-report --member --week --format --output`.
+- [x] **Recovery**: `backup-db [--to]` (SQLite online backup into `data/backups/`, never overwrites, folder 0700 and
+  file 0600). Restore steps are in the README under *Data and privacy*.
+- [x] **Safety**: board and meeting text is autoescaped on the page and set through `textContent` in JS. CSV/TSV
+  cells that start with `= + - @` get a `'` and tabs and newlines are flattened, so a hostile ADO title cannot become
+  a formula. A summary holds only that member's data. Every output starts with a "generated automatically, please
+  check" disclaimer. Nothing is emailed by the engine.
+
+Verification:
+
+```bash
+pytest -q tests/test_weekly_reports.py
+docker build --target test -t dga-test . && docker run --rm dga-test
+docker compose up --build -d
+```
+
+```bash
+docker compose exec governance-agent python -m app.cli weekly-report --member <email> --format text
+```
+
+```bash
+docker compose exec governance-agent python -m app.cli backup-db && docker compose down
+```
+
+**Verification log (weekly summaries)**
+- [x] `pytest -q` gives 222 passed (207 earlier + 15 in `tests/test_weekly_reports.py`) on Python 3.13 and 3.12.3.
+  `ruff` (E,F,W,I,B,UP,SIM) is clean. The new tests cover every item status, hours logged, ordering, per-member
+  isolation, determinism, notes, unknown and excluded members, the CSV BOM and formula escaping, the text layout,
+  every route and error code, the mailto length limit, the dashboard tab, the CLI and `backup-db` (including refusal
+  to overwrite and the file modes).
+- [x] The image builds (runtime and test targets). `docker run --rm --network none dga-test` gives 219 passed and 3
+  skipped.
+- [x] End-to-end with `docker compose` (read-only root filesystem) on a database with a week of snapshots and
+  standups:
+  - JSON, CSV (`text/csv`, `attachment; filename="weekly-summary-dev.alpha-2026-12-07.csv"`, a BOM, 13 rows, the
+    formula title written as `'=HYPERLINK(…)`) and text.
+  - 404 for unknown and excluded members; 400 for a future or invalid week; the overview API.
+  - The report page escapes board text and has a `mailto:` link. The dashboard tab defaults to last week on a
+    Monday. A cross-site POST still returns 403.
+  - `backup-db` inside the container writes `data/backups/…` and refuses an existing name (exit 2).
+  - Restore drill: stop, replace `pulse_history.db` with the backup, start. The regenerated CSV is byte-identical,
+    and the logs show no errors.
+  - With the shipped config and an empty database, `/health` returns 200, the overview has no members, and the
+    dashboard shows the usual "No ADO snapshot yet".
+- [x] Rendered in Chromium (Playwright) in light and dark, and at 420px wide (the tab and the report page): no
+  console errors and no page overflow; wide tables scroll inside their card. *Copy rows for Excel* put the header
+  and 13 rows on the clipboard and announced it.
+- [ ] Paste into the team's real activity sheet (manual): check that the column order suits it, or reorder the
+  columns after pasting.
 
 ---
 

@@ -1,7 +1,7 @@
 """Command-line entrypoint: ``python -m app.cli <command>``.
 
-Commands: ``init-db``, ``check-config``, ``check-tls``, ``sync-ado``, ``evaluate-drift``,
-``ingest-circleback``, ``notify`` and ``run-daily``.
+Commands: ``init-db``, ``backup-db``, ``check-config``, ``check-tls``, ``sync-ado``, ``evaluate-drift``,
+``ingest-circleback``, ``notify``, ``run-daily`` and ``weekly-report``.
 Exit codes: 0 ok, 1 config error, 2 run failure.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from app.clients.tls import (
     probe_tls,
 )
 from app.config import AppConfig, ConfigError, RuntimeSettings, Secrets, configure_logging, load_config
+from app.services import weekly_report as wr
 from app.services.delta_engine import NoSnapshotError, evaluate_drift
 from app.services.notifier import NotEvaluatedError, NotifierAlreadyRunning, governance_mode, run_notifier
 from app.services.scheduler import run_daily
@@ -41,6 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", help="Path to SQLite DB (default: $DB_PATH)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init-db", help="Create or migrate the SQLite database")
+    backup = sub.add_parser("backup-db", help="Copy the SQLite database to a backup file (safe while the app runs)")
+    backup.add_argument("--to", type=Path, metavar="PATH",
+                        help="Backup file (default: backups/pulse_history-<UTC time>.db next to the database)")
     sub.add_parser("check-config", help="Validate lead-config.yaml and print the effective mode")
     sub.add_parser("sync-ado", help="Run one ADO Area Path discovery + snapshot sync")
     drift = sub.add_parser("evaluate-drift", help="Evaluate drift alerts and write the daily digest")
@@ -63,6 +68,13 @@ def build_parser() -> argparse.ArgumentParser:
     notify.add_argument("--dry-run", action="store_true", help="Record previews only; never call Outlook")
     daily = sub.add_parser("run-daily", help="Sync ADO, ingest standups, evaluate drift, then run the notifier")
     daily.add_argument("--dry-run", action="store_true", help="Run the notifier step as a dry run")
+    weekly = sub.add_parser(
+        "weekly-report", help="One member's weekly summary, built from stored ADO snapshots and standup notes",
+    )
+    weekly.add_argument("--member", required=True, help="The member's email")
+    weekly.add_argument("--week", type=_iso_date, help="Any day of the week (YYYY-MM-DD; default: this week)")
+    weekly.add_argument("--format", choices=("text", "csv", "json"), default="text")
+    weekly.add_argument("--output", type=Path, metavar="PATH", help="Write to this file instead of standard output")
     tls = sub.add_parser("check-tls", help="Diagnose HTTPS trust (corporate proxy / antivirus inspection)")
     tls.add_argument("urls", nargs="*", help="URLs to probe (default: the configured ADO base URL)")
     return parser
@@ -132,6 +144,26 @@ def ingest_circleback(cfg: AppConfig, db_path: str, *, files: list[Path] | None,
     return 0 if summary.status == "success" else 2
 
 
+def weekly_report(cfg: AppConfig, db_path: str, *, member: str, week: str | None, fmt: str,
+                  output: Path | None) -> int:
+    db.init_db(db_path)
+    today = _today(cfg)
+    try:
+        span = wr.Week.parse(week, today)
+        with db.session(db_path) as conn:
+            report = wr.build_weekly_report(conn, cfg, member, span, today=today)
+    except (wr.WeekError, wr.UnknownMemberError) as exc:
+        print(f"WEEKLY REPORT FAILED: {exc}", file=sys.stderr)
+        return 2
+    rendered = {"text": wr.render_text, "csv": wr.render_csv}.get(fmt, lambda r: json.dumps(r, indent=2) + "\n")(report)
+    if output:
+        output.write_text(rendered, encoding="utf-8", newline="")
+        print(f"Wrote {output}")
+    else:
+        sys.stdout.write(rendered.lstrip("\ufeff"))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     runtime = RuntimeSettings()
@@ -145,6 +177,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "init-db":
         version = db.init_db(db_path)
         print(f"Database ready at {db_path} (schema v{version})")
+        return 0
+
+    if args.command == "backup-db":
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        target = args.to or Path(db_path).parent / "backups" / f"pulse_history-{stamp}.db"
+        try:
+            written = db.backup(db_path, target)
+        except (db.DatabaseError, OSError, sqlite3.Error) as exc:
+            print(f"BACKUP FAILED: {exc}", file=sys.stderr)
+            return 2
+        print(f"Backed up {db_path} to {written} ({written.stat().st_size} bytes)")
         return 0
 
     try:
@@ -216,6 +259,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(summary.to_dict(), indent=2))
         return 0 if summary.status == "success" else 2
+
+    if args.command == "weekly-report":
+        return weekly_report(cfg, db_path, member=args.member, week=args.week, fmt=args.format, output=args.output)
 
     if args.command == "run-daily":
         db.init_db(db_path)

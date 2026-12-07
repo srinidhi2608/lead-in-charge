@@ -187,6 +187,12 @@
     .ratio-bar { display: block; height: 8px; width: calc(var(--w) * 1%); min-width: 1px; background: var(--series-1);
                  border-radius: 0 4px 4px 0; }
     .kpis + .card { margin-top: 16px; }
+    .picker { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; }
+    .picker label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink-2); }
+    .picker select { font: inherit; font-size: 13.5px; padding: 6px 8px; border-radius: 6px; min-width: 240px;
+                     border: 1px solid var(--border); background: var(--surface); color: var(--ink); }
+    table.week-grid td { min-width: 150px; }
+    .cell-link { font-weight: 600; }
 
     #tip { position: absolute; z-index: 50; max-width: 340px; background: var(--ink); color: var(--surface);
            padding: 6px 9px; border-radius: 6px; font-size: 12.5px; line-height: 1.4; pointer-events: none;
@@ -288,6 +294,7 @@
     <button type="button" role="tab" id="tab-team" data-tab="team" aria-controls="panel-team" aria-selected="false" tabindex="-1">Team<span class="n">{{ view.members|length }}</span></button>
     <button type="button" role="tab" id="tab-drift" data-tab="drift" aria-controls="panel-drift" aria-selected="false" tabindex="-1">Drift &amp; changes<span class="n">{{ view.alerts|length }}</span></button>
     <button type="button" role="tab" id="tab-standups" data-tab="standups" aria-controls="panel-standups" aria-selected="false" tabindex="-1">Standups<span class="n">{{ standups.rows|length }}</span></button>
+    <button type="button" role="tab" id="tab-reports" data-tab="reports" aria-controls="panel-reports" aria-selected="false" tabindex="-1">Weekly reports</button>
     <button type="button" role="tab" id="tab-notifications" data-tab="notifications" aria-controls="panel-notifications" aria-selected="false" tabindex="-1">Notifications<span class="n">{{ notices.rows|length }}</span></button>
   </nav>
 
@@ -632,6 +639,67 @@
               </td>
               <td>{{ 'Notes' if m.has_notes else 'No notes' }} · {{ m.action_items }} action item(s) · {% if m.transcript_lines %}{{ m.transcript_lines }} transcript line(s){% else %}no transcript{% endif %}</td>
               <td data-sort="{{ m.snapshot_date or '' }}">{{ m.snapshot_date or '–' }}{% if m.snapshot_after_meeting %}<div class="field">First ADO sync, after the meeting</div>{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+  </section>
+
+  {# ============================================================== Weekly reports #}
+  {% set wk = reports %}
+  <section id="panel-reports" role="tabpanel" aria-labelledby="tab-reports">
+    <div class="card">
+      <h2>Weekly summary for one person</h2>
+      <p class="subtitle">What one person did in a week, built from the daily ADO snapshots and their stored standup
+        notes. No LLM call is made, so any past week can be regenerated. Open it, check it, then copy the rows into the
+        activity tracker or send it to them to verify. Nothing is emailed from here.</p>
+      {% if wk.members %}
+      <form class="picker" method="get" action="/reports/weekly">
+        <label>Member
+          <select name="member" required>
+            <option value="">Choose a member…</option>
+            {% if wk.former %}<optgroup label="Current team">{% endif %}
+            {% for m in wk.current %}<option value="{{ m.email }}">{{ m.name }} ({{ m.role }})</option>{% endfor %}
+            {% if wk.former %}</optgroup><optgroup label="Earlier members">
+            {% for m in wk.former %}<option value="{{ m.email }}">{{ m.name }}</option>{% endfor %}</optgroup>{% endif %}
+          </select></label>
+        <label>Week
+          <select name="week">
+            {% for w in wk.weeks %}<option value="{{ w.iso }}"{% if w.iso == wk.default_week %} selected{% endif %}>Week of {{ w.label }}{% if w.this_week %} (this week){% endif %}</option>{% endfor %}
+          </select></label>
+        <button type="submit" class="btn">Open weekly summary</button>
+      </form>
+      {% if not wk.circleback_enabled %}<p class="note">Circleback is off, so summaries use Azure DevOps only. Standup updates, unplanned work and blockers appear once standups are ingested.</p>{% endif %}
+      {% else %}
+      <div class="empty">No team members yet. Click <b>Sync ADO</b> first.</div>
+      {% endif %}
+    </div>
+
+    {% if wk.overview.members %}
+    <div class="card flush">
+      <div class="head">
+        <h2>Team at a glance</h2>
+        <p class="subtitle">The last {{ wk.overview.weeks|length }} weeks. <b>Worked on</b> counts items that changed on the board
+          or came up in a standup; <b>done</b> counts items resolved or closed. Each cell opens that week's summary.</p>
+      </div>
+      <div class="table-wrap">
+        <table class="data week-grid" id="week-grid">
+          <thead><tr><th>Member</th>{% for w in wk.overview.weeks %}<th>Week of {{ w.label }}</th>{% endfor %}</tr></thead>
+          <tbody>
+          {% for m in wk.overview.members %}
+            <tr>
+              <td>{{ m.name }}<div class="field">{{ m.email }}{% if not m.current %} · earlier member{% endif %}</div></td>
+              {% for c in m.cells %}
+              <td>{% set href = '/reports/weekly?member=' ~ (m.email|urlencode) ~ '&week=' ~ c.week %}
+                {% if c.empty %}<a href="{{ href }}" class="muted">Nothing recorded</a>
+                {% else %}<a href="{{ href }}" class="cell-link">{{ c.items_worked }} worked on · {{ c.completed }} done</a>
+                  <div class="field">{{ c.standups }} standup{{ '' if c.standups == 1 else 's' }}{% if c.hours_logged %} · {{ '%g'|format(c.hours_logged) }}h logged{% endif %}</div>
+                  {% if c.blockers %}<span class="sev st-warning">{{ icon('warning') }}{{ c.blockers }} blocker{{ '' if c.blockers == 1 else 's' }}</span>{% endif %}
+                {% endif %}</td>
+              {% endfor %}
             </tr>
           {% endfor %}
           </tbody>

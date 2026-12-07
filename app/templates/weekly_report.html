@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weekly summary · {{ r.member.name }} · {{ r.week.label }}</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --grid: #e7e7e7; --chip: #f1f1f1;
+    --border: rgba(11, 11, 11, .10); --hover: rgba(11, 11, 11, .035); --link: #1b64be;
+    --btn: #1b64be; --btn-ink: #ffffff; --focus: #1b64be;
+    --status-good: #0aac23; --status-warning: #fbb315; --tint-warning: rgba(251, 179, 21, .15);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --chip: #242424;
+      --border: rgba(255, 255, 255, .10); --hover: rgba(255, 255, 255, .045); --link: #6aabf1;
+      --btn: #338ced; --btn-ink: #0b0b0b; --focus: #6aabf1; --tint-warning: rgba(251, 179, 21, .12);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .muted, .field { color: var(--ink-2); }
+  .field { font-size: 12px; }
+  .ic { width: 14px; height: 14px; flex: none; }
+  .st-good .ic { color: var(--status-good); }
+  .st-warning .ic { color: var(--status-warning); }
+  .sev { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; white-space: nowrap; }
+
+  header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 16px 28px 14px; }
+  header .back { font-size: 13px; }
+  header h1 { font-size: 21px; margin: 6px 0 2px; font-weight: 650; }
+  header .meta { color: var(--ink-2); }
+  .switch { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+  .switch select { font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border);
+                   background: var(--surface); color: var(--ink); max-width: 100%; }
+  .switch .nav { margin-left: auto; display: flex; gap: 14px; font-size: 13px; }
+  header .switch { max-width: 1124px; }  /* the right edge of main's content */
+
+  main { max-width: 1180px; padding: 18px 28px 36px; }
+  .notice { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--border); border-radius: 8px;
+            padding: 9px 12px; background: var(--tint-warning); margin-bottom: 14px; }
+  .notice .ic { margin-top: 3px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+  .btn { font: inherit; font-weight: 600; font-size: 13.5px; padding: 6px 13px; border-radius: 6px; cursor: pointer;
+         border: 1px solid var(--btn); background: var(--btn); color: var(--btn-ink); display: inline-block; }
+  .btn:hover { text-decoration: none; }
+  .btn.secondary { background: var(--surface); color: var(--ink); border-color: var(--border); }
+  #copy-status { color: var(--ink-2); font-size: 13px; }
+
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 13px; }
+  .kpi .label { color: var(--ink-2); font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+  .kpi .value { font-size: 26px; font-weight: 650; line-height: 1.25; }
+  .kpi .sub { color: var(--ink-2); font-size: 12px; }
+
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; }
+  .card > .head { padding: 13px 16px 4px; }
+  .card h2 { font-size: 15px; margin: 0; font-weight: 650; }
+  .card .subtitle { color: var(--ink-2); font-size: 12.5px; margin: 2px 0 8px; }
+  .card .body { padding: 4px 16px 14px; }
+  .empty { color: var(--ink-2); padding: 6px 16px 14px; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  table.wide { min-width: 960px; }  /* scroll sideways on a phone instead of one word per line */
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  th { font-size: 12px; color: var(--ink-2); font-weight: 600; white-space: nowrap; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tbody tr:hover { background: var(--hover); }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.date { white-space: nowrap; }
+  .updates { margin: 4px 0 0; padding: 0; list-style: none; font-size: 13px; }
+  .updates li + li { margin-top: 2px; }
+  .cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 900px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+  .cols .card { margin-bottom: 0; }
+  ul.plain { margin: 0; padding-left: 18px; }
+  ul.plain li + li { margin-top: 4px; }
+  .cols + .card, .cols + section { margin-top: 16px; }
+  footer { color: var(--ink-2); font-size: 12px; padding: 0 28px 24px; }
+  textarea.copy-source { position: absolute; left: -9999px; width: 1px; height: 1px; }
+
+  @media print {
+    :root { color-scheme: light; --page: #ffffff; --surface: #ffffff; --ink: #000000; --ink-2: #444444; }
+    header .back, .switch, .actions, footer { display: none; }
+    header, main { padding-left: 0; padding-right: 0; }
+    .card, .kpi { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <symbol id="i-warning" viewBox="0 0 16 16"><path d="M8 1.2 15.3 14.4H.7Z" fill="currentColor" stroke="currentColor"
+    stroke-linejoin="round"/><path d="M8 6v4M8 12.1v.3" stroke="#0b0b0b" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-good" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7.5" fill="currentColor"/>
+    <path d="m4.6 8.2 2.3 2.3 4.5-4.7" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"
+      stroke-linejoin="round"/></symbol>
+</svg>
+{% macro icon(status) %}<svg class="ic" aria-hidden="true"><use href="#i-{{ status }}"/></svg>{% endmacro %}
+{% set t = r.totals %}
+{% set src = r.sources %}
+
+<header>
+  <a class="back" href="/#reports">← Dashboard</a>
+  <h1>Weekly summary · {{ r.member.name }}</h1>
+  <div class="meta">{{ r.member.email }} · {{ r.member.role }} · Week of {{ r.week.label }}{% if src.week_in_progress %} (in progress){% endif %}</div>
+  <form class="switch" method="get" action="/reports/weekly" aria-label="Choose another summary">
+    <select name="member" aria-label="Member">
+      {% for m in members %}<option value="{{ m.email }}"{% if m.email == r.member.email %} selected{% endif %}>{{ m.name }}{% if not m.current %} (earlier member){% endif %}</option>{% endfor %}
+    </select>
+    <select name="week" aria-label="Week">
+      {% for w in weeks %}<option value="{{ w.iso }}"{% if w.iso == r.week.start %} selected{% endif %}>Week of {{ w.label }}</option>{% endfor %}
+    </select>
+    <button type="submit" class="btn secondary">Show</button>
+    <span class="nav">
+      {% if previous %}<a href="/reports/weekly?member={{ r.member.email|urlencode }}&amp;week={{ previous }}">← Previous week</a>{% endif %}
+      {% if next %}<a href="/reports/weekly?member={{ r.member.email|urlencode }}&amp;week={{ next }}">Next week →</a>{% endif %}
+    </span>
+  </form>
+</header>
+
+<main>
+  <div class="notice" role="note">{{ icon('warning') }}<div>{{ r.disclaimer }} Share it with {{ r.member.name }} to verify before it goes into the activity tracker.</div></div>
+
+  <div class="actions" role="group" aria-label="Copy or share this summary">
+    <button type="button" class="btn" data-copy="copy-tsv">Copy rows for Excel</button>
+    <button type="button" class="btn secondary" data-copy="copy-text">Copy as text</button>
+    <a class="btn secondary" href="{{ csv_url }}" download>Download CSV</a>
+    <a class="btn secondary" href="{{ mailto }}">{% if mail_has_body %}Email to {{ r.member.name }}{% else %}Email to {{ r.member.name }} (paste the summary){% endif %}</a>
+    <button type="button" class="btn secondary" data-print>Print</button>
+    <span id="copy-status" role="status" aria-live="polite"></span>
+  </div>
+
+  <section class="kpis" aria-label="This week in numbers">
+    <div class="kpi"><div class="label">Worked on</div><div class="value">{{ t.items_worked }}</div><div class="sub">Work items that changed or came up in a standup</div></div>
+    <div class="kpi st-good"><div class="label">{% if t.completed %}{{ icon('good') }}{% endif %}Completed</div><div class="value">{{ t.completed }}</div><div class="sub">Resolved, or closed / moved off the board</div></div>
+    <div class="kpi"><div class="label">Standups</div><div class="value">{{ t.standups }}</div><div class="sub">{% if src.standups_failed %}{{ src.standups_failed }} could not be read{% elif r.sources.circleback_enabled %}With notes extracted{% else %}Circleback is off{% endif %}</div></div>
+    <div class="kpi"><div class="label">Hours logged</div><div class="value">{{ '%g'|format(t.hours_logged) }}h</div><div class="sub">Completed work added in ADO</div></div>
+    <div class="kpi"><div class="label">Unplanned work</div><div class="value">{{ t.unplanned }}</div><div class="sub">Reported in standups</div></div>
+    <div class="kpi{% if t.blockers %} st-warning{% endif %}"><div class="label">{% if t.blockers %}{{ icon('warning') }}{% endif %}Blockers</div><div class="value">{{ t.blockers }}</div><div class="sub">Raised in standups</div></div>
+  </section>
+
+  {% set active = r['items']|rejectattr('status', 'equalto', 'idle')|list %}
+  <section class="card">
+    <div class="head"><h2>Work items</h2>
+      <p class="subtitle">Each item the board or the standups connect to {{ r.member.name }} this week, completed work first.</p></div>
+    {% if active %}
+    <div class="table-wrap"><table class="wide">
+      <thead><tr><th>Work item</th><th>This week</th><th>State</th><th class="num">Remaining</th><th class="num">Logged</th><th>From the standups</th></tr></thead>
+      <tbody>
+      {% for i in active %}
+        <tr>
+          <td><a href="{{ i.url }}" target="_blank" rel="noopener noreferrer">#{{ i.work_item_id }}</a> {{ i.title }}<div class="field">{{ i.work_item_type }}{% if i.target_date %} · target {{ i.target_date }}{% endif %}</div></td>
+          <td>{% if i.status in ('closed', 'resolved') %}<span class="sev st-good">{{ icon('good') }}{{ i.status_label }}</span>{% else %}{{ i.status_label }}{% endif %}
+            {% if i.reassigned_to %}<div class="field">to {{ i.reassigned_to }}</div>{% endif %}</td>
+          <td>{% if i.state_start and i.state_end and i.state_start != i.state_end %}{{ i.state_start }} → {{ i.state_end }}{% elif i.status == 'closed' %}{{ i.state_start or '' }} → off the board{% else %}{{ i.state_end or i.state_start or '–' }}{% endif %}</td>
+          <td class="num">{% if i.status == 'closed' %}–{% elif i.remaining_start != i.remaining_end %}{{ '%g'|format(i.remaining_start) if i.remaining_start is not none else '?' }}h → {{ '%g'|format(i.remaining_end) if i.remaining_end is not none else '?' }}h{% elif i.remaining_end is not none %}{{ '%g'|format(i.remaining_end) }}h{% else %}–{% endif %}</td>
+          <td class="num">{% if i.hours_logged %}{{ '%g'|format(i.hours_logged) }}h{% else %}–{% endif %}</td>
+          <td>{% if i.updates %}<ul class="updates">{% for u in i.updates %}<li><span class="muted">{{ day_label(u.date) }}:</span> {{ u.summary or 'Mentioned in the standup' }}</li>{% endfor %}</ul>{% else %}<span class="muted">–</span>{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}
+    <div class="empty">No work item changed on the board or came up in a standup this week.</div>
+    {% endif %}
+  </section>
+
+  <div class="cols">
+    <section class="card"><div class="head"><h2>Unplanned work</h2><p class="subtitle">Work mentioned in standups that is not on the board</p></div>
+      <div class="body">{% if r.unplanned %}<ul class="plain">{% for e in r.unplanned %}<li>{{ e.text }}<div class="field">{% for d in e.dates %}{{ day_label(d) }}{% if not loop.last %}, {% endif %}{% endfor %}</div></li>{% endfor %}</ul>{% else %}<span class="muted">None reported</span>{% endif %}</div></section>
+    <section class="card"><div class="head"><h2>Blockers</h2><p class="subtitle">Raised in standups</p></div>
+      <div class="body">{% if r.blockers %}<ul class="plain">{% for e in r.blockers %}<li>{{ e.text }}<div class="field">{% for d in e.dates %}{{ day_label(d) }}{% if not loop.last %}, {% endif %}{% endfor %}</div></li>{% endfor %}</ul>{% else %}<span class="muted">None raised</span>{% endif %}</div></section>
+    <section class="card"><div class="head"><h2>Follow-ups</h2><p class="subtitle">Standup action items assigned to {{ r.member.name }}</p></div>
+      <div class="body">{% if r.follow_ups %}<ul class="plain">{% for e in r.follow_ups %}<li>{{ e.text }}<div class="field">{% for d in e.dates %}{{ day_label(d) }}{% if not loop.last %}, {% endif %}{% endfor %}</div></li>{% endfor %}</ul>{% else %}<span class="muted">None</span>{% endif %}</div></section>
+  </div>
+
+  <section class="card">
+    <div class="head"><h2>Daily activity</h2>
+      <p class="subtitle">One row per activity, oldest first. This is exactly what <b>Copy rows for Excel</b> and the CSV contain.</p></div>
+    {% if r.rows %}
+    <div class="table-wrap"><table class="wide">
+      <thead><tr><th>Date</th><th>Work item</th><th>Activity</th><th>Category</th><th>Source</th><th class="num">Hours</th><th>Status at week end</th></tr></thead>
+      <tbody>
+      {% for row in r.rows %}
+        <tr>
+          <td class="date">{{ day_label(row.date) }}</td>
+          <td>{% if row.work_item_id %}#{{ row.work_item_id }} {{ row.title }}{% else %}<span class="muted">–</span>{% endif %}</td>
+          <td>{{ row.activity }}</td>
+          <td>{{ row.category }}</td>
+          <td>{{ row.source }}</td>
+          <td class="num">{% if row.hours %}{{ '%g'|format(row.hours) }}h{% endif %}</td>
+          <td>{{ row.status }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}
+    <div class="empty">Nothing was recorded for this week.</div>
+    {% endif %}
+  </section>
+
+  {% set idle = r['items']|selectattr('status', 'equalto', 'idle')|list %}
+  {% if idle %}
+  <section class="card">
+    <div class="head"><h2>Still open, no progress recorded this week</h2>
+      <p class="subtitle">Assigned to {{ r.member.name }} at the end of the week, with no state or effort change on the board and no standup mention. Worth asking about.</p></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Work item</th><th>State</th><th class="num">Remaining</th><th>Target date</th></tr></thead>
+      <tbody>
+      {% for i in idle %}
+        <tr><td><a href="{{ i.url }}" target="_blank" rel="noopener noreferrer">#{{ i.work_item_id }}</a> {{ i.title }}<div class="field">{{ i.work_item_type }}</div></td>
+          <td>{{ i.state_end or '–' }}</td>
+          <td class="num">{% if i.remaining_end is not none %}{{ '%g'|format(i.remaining_end) }}h{% else %}–{% endif %}</td>
+          <td>{{ i.target_date or 'Not set' }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+  </section>
+  {% endif %}
+
+  <section class="card">
+    <div class="head"><h2>How this was built</h2></div>
+    <div class="body">
+      <ul class="plain">
+        {% for n in r.notes %}<li>{{ n }}</li>{% endfor %}
+        <li>ADO snapshots used: {% if src.baseline_snapshot %}{{ src.baseline_snapshot }} (before the week), {% endif %}{{ src.snapshots|join(', ') if src.snapshots else 'none this week' }}.</li>
+        <li>Generated {{ generated }} ({{ cfg.lead.timezone }}).</li>
+      </ul>
+    </div>
+  </section>
+
+  <textarea id="copy-tsv" class="copy-source" readonly tabindex="-1" aria-hidden="true">{{ tsv }}</textarea>
+  <textarea id="copy-text" class="copy-source" readonly tabindex="-1" aria-hidden="true">{{ text }}</textarea>
+</main>
+
+<footer>v{{ version }} · Built from stored Azure DevOps snapshots and standup notes; no LLM call and no email is sent from this page.</footer>
+
+<script>
+  (() => {
+    const status = document.getElementById("copy-status");
+    const labels = { "copy-tsv": "Rows copied: paste them into the spreadsheet.", "copy-text": "Summary copied." };
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (err) {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.className = "copy-source";
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand("copy");
+        area.remove();
+        return ok;
+      }
+    }
+    document.querySelectorAll("[data-copy]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const id = button.dataset.copy;
+        const ok = await copyText(document.getElementById(id).value);
+        status.textContent = ok ? labels[id] : "Copy failed: select the table and copy it manually.";
+      });
+    });
+    const print = document.querySelector("[data-print]");
+    if (print) print.addEventListener("click", () => window.print());
+  })();
+</script>
+</body>
+</html>

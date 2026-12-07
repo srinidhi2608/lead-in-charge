@@ -8,6 +8,9 @@ A self-hosted, config-driven tool for an engineering lead. It does four things:
 - while the lead is out of office, and only then, sends transparent, clearly automated Outlook check-ins to the
   people concerned, with the acting backup in CC.
 
+It also turns a week of board changes and standup notes into a per-person **weekly summary** that the member can
+check and copy into the activity tracker their people manager reads.
+
 It runs as one Docker container (FastAPI, SQLite and an in-process scheduler) and serves a dashboard on
 `http://127.0.0.1:8080`.
 
@@ -30,6 +33,7 @@ It runs as one Docker container (FastAPI, SQLite and an in-process scheduler) an
 - [Connecting the services](#connecting-the-services): ADO, Circleback, LLM, Outlook
 - [The notifier: modes, locks and check-ins](#the-notifier-modes-locks-and-check-ins)
 - [Scheduler](#scheduler)
+- [Weekly summaries for the activity tracker](#weekly-summaries-for-the-activity-tracker)
 - [Dashboard](#dashboard)
 - [CLI reference](#cli-reference)
 - [HTTP API reference](#http-api-reference)
@@ -430,6 +434,48 @@ Leave it off to drive the pipeline from the dashboard, or from an external sched
 docker compose exec -T governance-agent python -m app.cli run-daily
 ```
 
+## Weekly summaries for the activity tracker
+
+The **Weekly reports** tab builds a draft of what one person did in a week, so they do not have to write their
+activity sheet from memory. The lead generates it, sends it to the person to check, and the person corrects it and
+copies it into the tracker their people manager reads.
+
+1. Open **Weekly reports**, pick a member and a week (Monday to Sunday in the lead's time zone), and click
+   **Open weekly summary**. On a Monday or Tuesday the previous week is selected by default. The **Team at a
+   glance** grid shows the last four weeks for everyone; each cell opens that person's summary.
+2. The summary page lists:
+   - **Work items**: completed, worked on, reported in standups only, and handed over, with the state and
+     remaining work at the start and end of the week, and the hours logged in ADO (the increase in
+     *Completed Work*);
+   - **Unplanned work**, **Blockers** and **Follow-ups**, taken from that person's own standup extractions and the
+     meeting's action items;
+   - **Daily activity**: one dated row per board change or standup line, in the column order of a typical
+     activity sheet (Date, Day, Member, Work item, Title, Activity, Category, Source, Hours logged, Status at week
+     end);
+   - items still open with no progress recorded, and notes on what the data cannot show.
+3. Share it:
+   - **Copy rows for Excel** copies the Daily activity table as tab-separated rows that paste straight into a
+     sheet; **Download CSV** gives the same rows as a file (UTF-8, opens in Excel);
+   - **Copy as text** copies a readable summary for an email or chat;
+   - **Email to …** opens *your own* mail client with the summary addressed to the person (if it is too long for a
+     link, paste it from **Copy as text**). The engine itself never sends weekly summaries;
+   - **Print** gives a clean page, or a PDF through the browser.
+
+How it is built:
+
+- Only from data already stored in `pulse_history.db`: the daily ADO snapshots, and the standup extractions the
+  LLM made when the meeting was ingested. Generating a summary makes no LLM call and no network call, so the same
+  week always gives the same result, and any past week can be regenerated.
+- The week is compared with the last sync before its Monday. A change is dated by the daily sync that first saw
+  it; an item that leaves the active board is shown as "closed, or moved out of the area".
+- A summary holds only that member's items, standup lines and action items. Excluded accounts
+  (`ado.exclude_emails`) have no summary. Members who have left the team stay selectable for weeks they were in.
+- Board and meeting text is escaped on the page. In copied rows and CSV, a cell that starts with `=`, `+`, `-` or
+  `@` gets a leading `'` so the spreadsheet never runs it as a formula; tabs and line breaks are flattened.
+- Every summary starts with a note that it was generated automatically and must be checked before use.
+
+The same summary is available from the CLI (`weekly-report`) and the API (`/api/reports/weekly`).
+
 ## Dashboard
 
 `http://127.0.0.1:${APP_PORT}`: server-rendered, with no build step and no external assets. It works in light and
@@ -442,6 +488,7 @@ dark mode. Untrusted ADO and meeting text is always escaped.
 | Team | The discovered roster: role, source (team or assignee), per-stage counts, idle days, alerts. |
 | Drift & changes | All alerts with filters, the evaluation context and thresholds, and every day-over-day change. |
 | Standups | Per-member reconciliation, unplanned work, blockers and LLM status per meeting (when Circleback is enabled). |
+| Weekly reports | Pick a member and a week to open their [weekly summary](#weekly-summaries-for-the-activity-tracker); a four-week grid of the whole team. |
 | Notifications | Current mode with the three locks, Outlook and schedule status, check-in rules, and the full audit with each message body. |
 
 Toolbar buttons: **Sync ADO** (sync, then evaluate), **Evaluate drift**, **Ingest standups** (when enabled) and
@@ -457,6 +504,7 @@ Run inside the container with `docker compose exec governance-agent python -m ap
 | Command | Purpose |
 |---|---|
 | `init-db` | Create or migrate `data/pulse_history.db`. |
+| `backup-db [--to PATH]` | Copy the database to `data/backups/pulse_history-<UTC time>.db` (or `PATH`), readable only by its owner. Safe while the app runs; never overwrites a file. |
 | `check-config` | Validate the YAML and print the effective setup, the notifier mode and Outlook readiness. |
 | `check-tls [URL…]` | Diagnose HTTPS trust (default: the ADO URL). |
 | `sync-ado` | One ADO discovery and snapshot. |
@@ -464,6 +512,7 @@ Run inside the container with `docker compose exec governance-agent python -m ap
 | `ingest-circleback [--file F.json]… [--force]` | Poll Circleback, or import meeting JSON files, and reconcile. `--force` re-runs finished reconciliations. |
 | `notify [--dry-run]` | Run the notifier in the current mode. `--dry-run` never calls Outlook. |
 | `run-daily [--dry-run]` | Sync, ingest, evaluate, notify. `--dry-run` applies to the notifier step. |
+| `weekly-report --member EMAIL [--week YYYY-MM-DD] [--format text\|csv\|json] [--output PATH]` | A member's weekly summary. `--week` is any day of the week (default: this week). |
 
 ## HTTP API reference
 
@@ -486,6 +535,9 @@ with 403; `curl` and scripts are unaffected.
 | `POST /api/notify/run?dry_run=` | Run the notifier. 409 if already running or the snapshot is not evaluated; 502 if a check-in failed. |
 | `GET /api/notifications?limit=&status=&recipient=` | The notification audit, newest first. |
 | `GET /api/governance` | Mode, locks, Outlook status, schedule and notifier settings. |
+| `GET /api/reports/weekly?member=&week=&format=json\|csv\|text` | A member's weekly summary. `week` is any day of the week (default: this week). 404 for an unknown or excluded member, 400 for an invalid or future week. |
+| `GET /api/reports/weekly/overview?weeks=` | Per-member totals for the last 1 to 12 weeks (default 4). |
+| `GET /reports/weekly?member=&week=` | The printable weekly summary page. |
 
 ## Corporate proxies and TLS inspection
 
@@ -512,9 +564,35 @@ store.
 
 ## Data and privacy
 
-- All state is in one SQLite file, `./data/pulse_history.db`: snapshots, alerts, digests, standups,
-  reconciliations and the notification audit. Back it up or delete it like any file. The schema migrates itself
-  on startup.
+- All state is in one SQLite file, `./data/pulse_history.db`, and nothing in it is pruned:
+  - one ADO snapshot per day (teams, roster and every active work item), replaced only by a re-sync on the same
+    day;
+  - every Circleback meeting with its notes, action items and transcript;
+  - every LLM extraction (one row per meeting and member; a forced re-run replaces that row);
+  - alerts, digests and the notification audit.
+
+  The schema migrates itself on startup.
+- **Back up** with `backup-db`. It uses SQLite's online backup, so the copy is consistent even while the app is
+  writing:
+
+  ```bash
+  docker compose exec governance-agent python -m app.cli backup-db
+  ```
+
+  The copy goes to `./data/backups/`. Keep a copy somewhere else too: `./data` is on the same disk.
+- **Restore** by stopping the app and putting the backup in place:
+
+  ```bash
+  docker compose down
+  ```
+
+  ```bash
+  cp data/backups/pulse_history-20261207-180000.db data/pulse_history.db && rm -f data/pulse_history.db-wal data/pulse_history.db-shm
+  ```
+
+  ```bash
+  docker compose up -d
+  ```
 - The dashboard has no login; that is why it is bound to `127.0.0.1`. Do not publish it.
 - With Ollama, nothing leaves your network except the calls to ADO, Circleback and (when enabled) Microsoft Graph.
 - Team members are never configured by hand, and their names and emails never go in the YAML or the repository.

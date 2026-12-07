@@ -1016,5 +1016,5 @@ def test_dashboard_tab_panels_are_siblings(team_snapshot: Path, config_dict: dic
         parser = Panels()
         parser.feed(client.get("/").text)
     assert parser.seen == ["panel-overview", "panel-items", "panel-team", "panel-drift", "panel-standups",
-                           "panel-notifications"]
+                           "panel-reports", "panel-notifications"]
     assert parser.nested == [] and parser.stack == []
