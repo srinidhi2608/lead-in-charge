@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -37,6 +37,7 @@ from app.clients.llm_client import ExternalLLMNotAllowedError, LLMConfigurationE
 from app.clients.tls import default_ssl_context, extra_ca_location, find_extra_ca_files
 from app.config import AppConfig, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services import dashboard
+from app.services import target_dates as td
 from app.services import weekly_report as wr
 from app.services.delta_engine import RUN_TYPE as DRIFT_RUN_TYPE
 from app.services.delta_engine import NoSnapshotError, evaluate_drift, workitem_base_url
@@ -272,6 +273,51 @@ def create_app(
             "items": [{k: v for k, v in r.items() if k not in hidden} for r in selected],
         }
 
+    @app.get("/api/work-items/target-dates", response_model=None)
+    def target_dates_export(
+        request: Request, format: Literal["csv", "json"] = "csv"  # noqa: A002 (public query parameter name)
+    ) -> Response | dict[str, Any]:
+        """The latest snapshot's work items with the target date in effect: the sheet to fill in Excel."""
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            snapshot_date = db.latest_snapshot_date(conn)
+            if snapshot_date is None:
+                raise HTTPException(status_code=409, detail="No ADO snapshot yet: run Sync ADO first.")
+            rows = td.export_rows(conn, snapshot_date)
+        if format == "json":
+            return {"snapshot_date": snapshot_date, "columns": list(td.EXPORT_COLUMNS), "items": rows}
+        return Response(td.render_export_csv(rows), media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{td.export_filename(snapshot_date)}"',
+            "Cache-Control": "no-store"})
+
+    @app.post("/api/work-items/target-dates")
+    async def target_dates_import(request: Request, dry_run: bool = False) -> dict[str, Any]:
+        """Read an edited sheet (the CSV file as the request body). All or nothing; then refresh drift alerts."""
+        ctx = _ctx(request)
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > td.MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="The file is larger than 2 MB.")
+        source = unquote(request.headers.get("x-file-name") or "upload")
+        try:
+            result = await run_in_threadpool(td.import_sheet, ctx.config, ctx.db_path, bytes(body),
+                                             source=source, dry_run=dry_run)
+        except td.SheetError as exc:
+            raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
+        result["summary"] = td.describe(result)
+        changed = not dry_run and (result["set"] or result["changed"] or result["cleared"])
+        if changed:  # deadline-risk alerts and the digest use target dates: evaluate the latest snapshot again
+            try:
+                drift = await run_in_threadpool(evaluate_drift, ctx.config, ctx.db_path)
+                result["drift"] = {"snapshot_date": drift.snapshot_date, "alerts": drift.alert_count}
+            except NoSnapshotError:
+                result["drift"] = None
+            except Exception as exc:  # the dates are saved either way; say why the alerts were not refreshed
+                logger.exception("Drift evaluation after a target-date import failed")
+                result["drift_error"] = f"Dates saved, but drift evaluation failed: {exc}"
+        return result
+
     @app.get("/api/sync/runs")
     def sync_runs(request: Request, limit: int = 20) -> dict[str, Any]:
         ctx = _ctx(request)
@@ -480,6 +526,13 @@ def create_app(
             standups = dashboard.standups_view(conn, cfg, today=today, snapshot_date=snapshot_date)
             notices = dashboard.notifications_view(conn, cfg, governance_status(ctx))
             reports = dashboard.weekly_reports_view(conn, cfg, today=today)
+            sheet_runs = db.recent_runs(conn, run_type=td.RUN_TYPE, limit=1)
+        items = view["items"] if view else []
+        sheet = {
+            "from_sheet": sum(1 for i in items if i["target_date_field"] == db.MANUAL_TARGET_FIELD),
+            "missing": sum(1 for i in items if not i["target_date"]),
+            "last_import": sheet_runs[0] if sheet_runs else None,
+        }
         context = {
             "version": __version__,
             "cfg": cfg,
@@ -495,6 +548,7 @@ def create_app(
             "standups": standups,
             "notices": notices,
             "reports": reports,
+            "sheet": sheet,
         }
         return TEMPLATES.TemplateResponse(request, "dashboard.html", context)
 

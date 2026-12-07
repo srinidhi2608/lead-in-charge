@@ -193,6 +193,15 @@
                      border: 1px solid var(--border); background: var(--surface); color: var(--ink); }
     table.week-grid td { min-width: 150px; }
     .cell-link { font-weight: 600; }
+    .sheet-card { display: grid; gap: 10px; }
+    .sheet-card h2 { margin-bottom: 2px; }
+    .sheet-card .subtitle { margin: 0; max-width: 900px; }
+    .sheet-stats { color: var(--ink-2); font-size: 13px; }
+    .sheet-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+    .sheet-actions .btn { text-decoration: none; }
+    .sheet-actions input[type=file] { font: inherit; font-size: 13px; max-width: 100%; color: var(--ink); }
+    .sheet-problems { margin: 0; padding-left: 20px; font-size: 13px; }
+    .sheet-problems li { margin: 2px 0; }
 
     #tip { position: absolute; z-index: 50; max-width: 340px; background: var(--ink); color: var(--surface);
            padding: 6px 9px; border-radius: 6px; font-size: 12.5px; line-height: 1.4; pointer-events: none;
@@ -373,6 +382,27 @@
 
   {# ============================================================== Work items #}
   <section id="panel-items" role="tabpanel" aria-labelledby="tab-items">
+    <div class="card sheet-card">
+      <div>
+        <h2>Target dates sheet</h2>
+        <p class="subtitle">Download the active work items, type the dates into the <b>Target date</b> column in Excel,
+          save the file as CSV and upload it here. Dates from the sheet are used instead of ADO's target date on this
+          dashboard, in the delivery horizon and in deadline alerts; ADO itself is not changed. Clearing a cell removes
+          that sheet date. Only the ID and Target date columns are read.</p>
+      </div>
+      <div class="sheet-stats">{{ sheet.from_sheet }} item{{ '' if sheet.from_sheet == 1 else 's' }} dated from the sheet ·
+        {{ sheet.missing }} still without a target date{% if sheet.last_import %} · last upload
+        {{ sheet.last_import.finished_at[:16]|replace('T', ' ') }} UTC{% if sheet.last_import.summary %}
+        ({{ sheet.last_import.summary.source }}: {{ sheet.last_import.summary.set }} new,
+        {{ sheet.last_import.summary.changed }} changed, {{ sheet.last_import.summary.cleared }} removed){% endif %}{% endif %}</div>
+      <div class="sheet-actions">
+        <a class="btn secondary" href="/api/work-items/target-dates" download>Download sheet (CSV)</a>
+        <input type="file" id="sheet-file" accept=".csv,text/csv" aria-label="Edited sheet (CSV)">
+        <button type="button" class="btn" id="sheet-upload">Upload and apply</button>
+        <span id="sheet-status" class="status" role="status" aria-live="polite"></span>
+      </div>
+      <ul id="sheet-problems" class="sheet-problems" hidden></ul>
+    </div>
     <div class="card flush">
       <div class="filters" data-filters="items-table" data-hash="items" role="search" aria-label="Filter work items">
         <input type="search" data-filter="q" data-match="text" placeholder="Search ID, title, assignee…" aria-label="Search work items">
@@ -410,7 +440,7 @@
               <td data-sort="{{ i.assigned_to_name or '' }}">{% if i.assigned_to_email %}{{ i.assigned_to_name }}{% else %}<span class="muted">Unassigned</span>{% endif %}</td>
               <td class="num" data-sort="{{ i.remaining_work if i.remaining_work is not none else '' }}">{{ '%g'|format(i.remaining_work) if i.remaining_work is not none else '–' }}</td>
               <td data-sort="{{ i.target_date or '' }}">
-                {% if i.target_date %}{{ i.target_date }}{% if i.target_date_field %} <span class="field" title="{{ i.target_date_field }}">{{ i.target_date_field.rsplit('.', 1)[-1] }}</span>{% endif %}
+                {% if i.target_date %}{{ i.target_date }}{% if i.target_date_field == 'Manual' %} <span class="field" title="Set in the target dates sheet">from sheet</span>{% elif i.target_date_field %} <span class="field" title="{{ i.target_date_field }}">{{ i.target_date_field.rsplit('.', 1)[-1] }}</span>{% endif %}
                   {% if ins.target_note %}<div class="note">{% if ins.horizon in ('overdue', 'due_soon') %}{{ icon('critical' if ins.horizon == 'overdue' else 'warning') }}{% endif %}{{ ins.target_note }}</div>{% endif %}
                 {% else %}<span class="tag st-serious">{{ icon('serious') }}MISSING</span>{% endif %}
               </td>
@@ -838,6 +868,62 @@
       }
     });
   });
+
+  /* ---------------------------------------------------------------- target dates sheet (upload) */
+  const sheetButton = $("#sheet-upload");
+  if (sheetButton) {
+    sheetButton.addEventListener("click", async () => {
+      const input = $("#sheet-file");
+      const status = $("#sheet-status");
+      const list = $("#sheet-problems");
+      list.replaceChildren();
+      list.hidden = true;
+      status.className = "status";
+      const file = input.files && input.files[0];
+      if (!file) {
+        status.className = "status err";
+        status.textContent = "Choose the edited CSV file first.";
+        return;
+      }
+      sheetButton.disabled = true;
+      status.textContent = "Reading " + file.name + "…";
+      try {
+        const res = await fetch("/api/work-items/target-dates", {
+          method: "POST", body: file,
+          headers: { "Content-Type": "text/csv", Accept: "application/json",
+                     "X-File-Name": encodeURIComponent(file.name) },
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const detail = body.detail;
+          status.className = "status err";
+          status.textContent = typeof detail === "string" ? detail : (detail && detail.message) || "HTTP " + res.status;
+          const problems = detail && Array.isArray(detail.problems) ? detail.problems : [];
+          problems.forEach((text) => {
+            const li = document.createElement("li");
+            li.textContent = text;
+            list.append(li);
+          });
+          list.hidden = problems.length === 0;
+          return;
+        }
+        status.textContent = body.summary + (body.drift_error ? " " + body.drift_error : "");
+        if (body.set.length || body.changed.length || body.cleared.length) {
+          const again = document.createElement("button");
+          again.type = "button";
+          again.className = "btn secondary";
+          again.textContent = "Show the updated dates";
+          again.addEventListener("click", () => window.location.reload());
+          status.append(" ", again);
+        }
+      } catch (err) {
+        status.className = "status err";
+        status.textContent = err.message;
+      } finally {
+        sheetButton.disabled = false;
+      }
+    });
+  }
 
   /* ---------------------------------------------------------------- filters (one row above each table) */
   const filterBars = new Map();

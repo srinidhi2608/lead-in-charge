@@ -96,6 +96,9 @@ class LeadConfig(_StrictModel):
     display_name: str = "Delivery Lead"
     email: str
     timezone: str = "UTC"
+    # How to read dates like 03/04/2026 in an uploaded target-date sheet when the file itself does not settle it
+    # (no date in it has a day above 12). DMY = 3 April, MDY = 4 March.
+    date_order: Literal["DMY", "MDY"] = "DMY"
 
     @field_validator("email")
     @classmethod

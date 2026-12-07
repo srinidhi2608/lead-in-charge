@@ -12,6 +12,7 @@ lead:
   display_name: "Delivery Lead"          # shown on the dashboard / digest
   email: "lead@example.com"              # lead's own mailbox (Graph drafts, Phase 4)
   timezone: "UTC"                        # IANA tz: snapshot dates, leave window, schedules
+  date_order: "DMY"                      # target-date sheet: read 03/04/2026 as day-first (DMY) or month-first (MDY)
 
 ado:
   organization: "your-ado-org"           # https://dev.azure.com/<organization>

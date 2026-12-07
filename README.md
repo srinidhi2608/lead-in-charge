@@ -33,6 +33,7 @@ It runs as one Docker container (FastAPI, SQLite and an in-process scheduler) an
 - [Connecting the services](#connecting-the-services): ADO, Circleback, LLM, Outlook
 - [The notifier: modes, locks and check-ins](#the-notifier-modes-locks-and-check-ins)
 - [Scheduler](#scheduler)
+- [Target dates from a sheet](#target-dates-from-a-sheet)
 - [Weekly summaries for the activity tracker](#weekly-summaries-for-the-activity-tracker)
 - [Dashboard](#dashboard)
 - [CLI reference](#cli-reference)
@@ -148,6 +149,7 @@ fails at startup instead of being ignored. The shipped file is commented and wor
 | `display_name` | `Delivery Lead` | Shown on the dashboard and in check-ins ("{name} is out of office…"). |
 | `email` | required | The lead's address. The default Outlook sender mailbox; the lead never receives member check-ins. |
 | `timezone` | `UTC` | IANA zone. Decides the snapshot date, working days, the leave window and the scheduler. |
+| `date_order` | `DMY` | How to read a date like `03/04/2026` in an uploaded [target dates sheet](#target-dates-from-a-sheet) when nothing in the file settles it: `DMY` (3 April) or `MDY` (4 March). |
 
 ### `ado`
 
@@ -159,7 +161,7 @@ fails at startup instead of being ignored. The shipped file is commented and wor
 | `exclude_emails` | `[]` | Exact or glob, case-insensitive (`*-bot@example.com`). Never in the roster, never alerted, never emailed. |
 | `closed_states` | `Closed, Done, Removed` | Items in these states are not "active". |
 | `work_item_types` | `[]` (all) | e.g. `["User Story", "Task", "Bug"]`. |
-| `target_date_fields` | `TargetDate, DueDate, FinishDate` (`Microsoft.VSTS.Scheduling.*`) | Ordered fallback; the first non-empty field is the item's target date, otherwise it shows as MISSING. Custom fields work too. |
+| `target_date_fields` | `TargetDate, DueDate, FinishDate` (`Microsoft.VSTS.Scheduling.*`) | Ordered fallback; the first non-empty field is the item's target date, otherwise it shows as MISSING. Custom fields work too. A date from the [target dates sheet](#target-dates-from-a-sheet) takes precedence. |
 | `role_inference` | see YAML | Activity and work-item-type lists used to label each member Dev, QA or Member (majority vote over their active items). |
 | `committed_states` | `Active, Committed, In Progress, Doing` | States in which an idle item counts as stalled. |
 | `closing_states` | `Resolved` | Items in these states never raise deadline risk. |
@@ -434,6 +436,42 @@ Leave it off to drive the pipeline from the dashboard, or from an external sched
 docker compose exec -T governance-agent python -m app.cli run-daily
 ```
 
+## Target dates from a sheet
+
+When ADO has no target date on most items, set them in Excel instead of in ADO. The engine never writes to ADO
+(the PAT is read-only); the dates are stored in the local database.
+
+1. On the **Work items** tab, click **Download sheet (CSV)**. You get `target-dates-<snapshot date>.csv` with one
+   row per active work item: **ID, Title, Type, State, Assigned to, Target date**. Target date is filled in where
+   the item already has one (from ADO or an earlier sheet), and empty otherwise.
+2. Open it in Excel and type the dates into **Target date**. Any usual format works: `2026-12-18`, `18-12-2026`,
+   `12/18/2026`, `18-Dec-26`. Do not change the **ID** column; the other columns are only there to help you and
+   are ignored.
+3. Save it as CSV (*File > Save As > CSV UTF-8*; plain *CSV* and *Unicode Text* also work, but `.xlsx` does not),
+   then choose the file next to **Upload and apply** and click it.
+
+What an upload does:
+
+- It is **all or nothing**. If any row has a problem (an unreadable date, a February 31st, an ID twice with
+  different dates), nothing is saved and every problem is listed with its row number.
+- A date that differs from ADO's is saved as the sheet date and takes precedence over ADO's target date
+  everywhere: the Work items table (marked *from sheet*), the delivery horizon, the *Missing target date* count,
+  deadline-risk alerts, the digest and check-ins.
+- A date equal to ADO's, or an **empty cell**, removes the sheet date, so ADO's own date (if any) applies again.
+  An empty cell cannot remove a date that is set in ADO itself.
+- IDs that were never synced are skipped and reported. Items not in the file keep whatever they had.
+- After a change, drift is evaluated again for the latest snapshot, so deadline alerts use the new dates
+  straight away.
+- Downloading and uploading a file without edits changes nothing, even after Excel has rewritten the dates in its
+  own format.
+
+Day-first or month-first: Excel saves dates in the computer's format. One date in the file with a day above 12
+(`18-12-2026` or `12/18/2026`) decides the order for the whole file; a file that mixes both is refused. If no date
+settles it (every date is like `03/04/2026`), `lead.date_order` decides.
+
+The same is available from the CLI (`export-target-dates`, `import-target-dates`) and the API
+(`/api/work-items/target-dates`).
+
 ## Weekly summaries for the activity tracker
 
 The **Weekly reports** tab builds a draft of what one person reported in a week's standups, so they do not have
@@ -487,7 +525,7 @@ dark mode. Untrusted ADO and meeting text is always escaped.
 | Tab | Shows |
 |---|---|
 | Overview | KPI tiles; team workload by stage; the target-date horizon (overdue, due soon, next two weeks, later, missing); top alerts; changes since the previous snapshot. |
-| Work items | Every active item, with search, filters (state, type, assignee, horizon, alerts) and sortable columns. Filters are kept in the URL. |
+| Work items | The [target dates sheet](#target-dates-from-a-sheet) (download, upload); every active item, with search, filters (state, type, assignee, horizon, alerts) and sortable columns. Filters are kept in the URL. |
 | Team | The discovered roster: role, source (team or assignee), per-stage counts, idle days, alerts. |
 | Drift & changes | All alerts with filters, the evaluation context and thresholds, and every day-over-day change. |
 | Standups | Per-member reconciliation, unplanned work, blockers and LLM status per meeting (when Circleback is enabled). |
@@ -516,6 +554,8 @@ Run inside the container with `docker compose exec governance-agent python -m ap
 | `notify [--dry-run]` | Run the notifier in the current mode. `--dry-run` never calls Outlook. |
 | `run-daily [--dry-run]` | Sync, ingest, evaluate, notify. `--dry-run` applies to the notifier step. |
 | `weekly-report --member EMAIL [--week YYYY-MM-DD] [--format text\|csv\|json] [--output PATH]` | A member's weekly summary. `--week` is any day of the week (default: this week). |
+| `export-target-dates [--output PATH]` | The target dates sheet (CSV) for the latest snapshot. |
+| `import-target-dates FILE [--dry-run]` | Read an edited sheet (`-` reads standard input), then evaluate drift again. `--dry-run` shows the changes and saves nothing. Exit 2 with every problem listed if the file is refused. |
 
 ## HTTP API reference
 
@@ -528,6 +568,8 @@ with 403; `curl` and scripts are unaffected.
 | `POST /api/sync/ado` | Run a sync. 409 while one is running, 503 without `ADO_PAT`, 502 on ADO errors. |
 | `GET /api/roster/latest` | Discovered teams and members. |
 | `GET /api/work-items/latest` | Active items. Query: `state`, `type`, `assignee` (email or `unassigned`), `horizon`, `alert`, `q`, `sort`, `order`. |
+| `GET /api/work-items/target-dates?format=csv\|json` | The target dates sheet for the latest snapshot (CSV download by default). 409 before the first sync. |
+| `POST /api/work-items/target-dates?dry_run=` | Upload an edited sheet as the request body (CSV, at most 2 MB; `X-File-Name` is recorded). 400 lists every problem and saves nothing; 413 if too large. Returns what changed and the refreshed drift result. |
 | `GET /api/sync/runs?limit=` | Recent runs of every pipeline. |
 | `POST /api/drift/evaluate?snapshot_date=` | Evaluate drift (default: the latest snapshot). |
 | `GET /api/drift/alerts/latest` | Alerts for the latest snapshot. |
@@ -572,7 +614,9 @@ store.
     day;
   - every Circleback meeting with its notes, action items and transcript;
   - every LLM extraction (one row per meeting and member; a forced re-run replaces that row);
-  - alerts, digests and the notification audit.
+  - alerts, digests and the notification audit;
+  - target dates from the sheet (one row per work item, with the file name and time of the upload; each upload
+    is also listed in `/api/sync/runs`).
 
   The schema migrates itself on startup.
 - **Back up** with `backup-db`. It uses SQLite's online backup, so the copy is consistent even while the app is

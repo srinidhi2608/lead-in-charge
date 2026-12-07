@@ -1,7 +1,8 @@
 """Command-line entrypoint: ``python -m app.cli <command>``.
 
 Commands: ``init-db``, ``backup-db``, ``check-config``, ``check-tls``, ``sync-ado``, ``evaluate-drift``,
-``ingest-circleback``, ``notify``, ``run-daily`` and ``weekly-report``.
+``ingest-circleback``, ``notify``, ``run-daily``, ``weekly-report``, ``export-target-dates`` and
+``import-target-dates``.
 Exit codes: 0 ok, 1 config error, 2 run failure.
 """
 
@@ -28,6 +29,7 @@ from app.clients.tls import (
     probe_tls,
 )
 from app.config import AppConfig, ConfigError, RuntimeSettings, Secrets, configure_logging, load_config
+from app.services import target_dates as td
 from app.services import weekly_report as wr
 from app.services.delta_engine import NoSnapshotError, evaluate_drift
 from app.services.notifier import NotEvaluatedError, NotifierAlreadyRunning, governance_mode, run_notifier
@@ -75,6 +77,15 @@ def build_parser() -> argparse.ArgumentParser:
     weekly.add_argument("--week", type=_iso_date, help="Any day of the week (YYYY-MM-DD; default: this week)")
     weekly.add_argument("--format", choices=("text", "csv", "json"), default="text")
     weekly.add_argument("--output", type=Path, metavar="PATH", help="Write to this file instead of standard output")
+    export_td = sub.add_parser(
+        "export-target-dates", help="Write the latest work items as a CSV sheet with a Target date column to fill in",
+    )
+    export_td.add_argument("--output", type=Path, metavar="PATH", help="CSV file to write (default: stdout)")
+    import_td = sub.add_parser(
+        "import-target-dates", help="Read target dates from an edited sheet (CSV) and refresh drift alerts",
+    )
+    import_td.add_argument("file", metavar="FILE", help="The edited CSV file, or - to read it from stdin")
+    import_td.add_argument("--dry-run", action="store_true", help="Check the file and show the changes; save nothing")
     tls = sub.add_parser("check-tls", help="Diagnose HTTPS trust (corporate proxy / antivirus inspection)")
     tls.add_argument("urls", nargs="*", help="URLs to probe (default: the configured ADO base URL)")
     return parser
@@ -161,6 +172,47 @@ def weekly_report(cfg: AppConfig, db_path: str, *, member: str, week: str | None
         print(f"Wrote {output}")
     else:
         sys.stdout.write(rendered.lstrip("\ufeff"))
+    return 0
+
+
+def export_target_dates(db_path: str, output: Path | None) -> int:
+    db.init_db(db_path)
+    with db.session(db_path) as conn:
+        snapshot_date = db.latest_snapshot_date(conn)
+        if snapshot_date is None:
+            print("EXPORT FAILED: no ADO snapshot yet; run sync-ado first.", file=sys.stderr)
+            return 2
+        rows = td.export_rows(conn, snapshot_date)
+    rendered = td.render_export_csv(rows)
+    if output:
+        output.write_text(rendered, encoding="utf-8", newline="")
+        print(f"Wrote {len(rows)} work item(s) from the {snapshot_date} snapshot to {output}")
+    else:
+        sys.stdout.write(rendered.lstrip("\ufeff"))
+    return 0
+
+
+def import_target_dates(cfg: AppConfig, db_path: str, file: str, *, dry_run: bool) -> int:
+    db.init_db(db_path)
+    try:
+        data = sys.stdin.buffer.read() if file == "-" else Path(file).read_bytes()
+        result = td.import_sheet(cfg, db_path, data, source="stdin" if file == "-" else Path(file).name,
+                                 dry_run=dry_run)
+    except OSError as exc:
+        print(f"IMPORT FAILED: {exc}", file=sys.stderr)
+        return 2
+    except td.SheetError as exc:
+        print(f"IMPORT FAILED: {exc.message}", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 2
+    print(td.describe(result))
+    if not dry_run and (result["set"] or result["changed"] or result["cleared"]):
+        try:
+            drift = evaluate_drift(cfg, db_path)
+            print(f"Drift re-evaluated for {drift.snapshot_date}: {drift.alert_count} alert(s).")
+        except NoSnapshotError:
+            pass
     return 0
 
 
@@ -259,6 +311,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(summary.to_dict(), indent=2))
         return 0 if summary.status == "success" else 2
+
+    if args.command == "export-target-dates":
+        return export_target_dates(db_path, args.output)
+
+    if args.command == "import-target-dates":
+        return import_target_dates(cfg, db_path, args.file, dry_run=args.dry_run)
 
     if args.command == "weekly-report":
         return weekly_report(cfg, db_path, member=args.member, week=args.week, fmt=args.format, output=args.output)

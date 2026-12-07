@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -198,6 +198,18 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         """,
         "CREATE INDEX ix_notify_recipient ON notification_audit (recipient_email, status, created_at)",
         "CREATE INDEX ix_notify_created ON notification_audit (created_at)",
+    ),
+    # 6: target dates the lead set in the downloaded work-item sheet. They take precedence over ADO's own
+    #    target-date fields when work items are read (list_work_items); ADO and the snapshots are never changed.
+    (
+        """
+        CREATE TABLE manual_target_dates (
+            work_item_id INTEGER PRIMARY KEY,
+            target_date  TEXT NOT NULL,
+            source       TEXT NOT NULL,
+            updated_at   TEXT NOT NULL
+        )
+        """,
     ),
 )
 
@@ -475,11 +487,27 @@ def list_roster(conn: sqlite3.Connection, snapshot_date: str) -> list[dict[str, 
     return result
 
 
+# What ``target_date_field`` says when the date came from the lead's sheet instead of an ADO field.
+MANUAL_TARGET_FIELD = "Manual"
+_EFFECTIVE_TARGET = "COALESCE(m.target_date, w.target_date)"
+
+
+def _effective_column(column: str) -> str:
+    if column == "target_date":
+        return f"{_EFFECTIVE_TARGET} AS target_date"
+    if column == "target_date_field":
+        return (f"CASE WHEN m.target_date IS NOT NULL THEN '{MANUAL_TARGET_FIELD}' "
+                "ELSE w.target_date_field END AS target_date_field")
+    return f"w.{column}"
+
+
 def list_work_items(conn: sqlite3.Connection, snapshot_date: str) -> list[dict[str, Any]]:
+    """A snapshot's work items, with the lead's sheet dates applied (``target_date_field`` = ``"Manual"``)."""
     rows = conn.execute(
-        f"SELECT {', '.join(WORK_ITEM_COLUMNS)} FROM work_item_snapshots "  # noqa: S608
-        "WHERE snapshot_date = ? "
-        "ORDER BY (target_date IS NULL) DESC, target_date, assigned_to_name COLLATE NOCASE, work_item_id",
+        f"SELECT {', '.join(_effective_column(c) for c in WORK_ITEM_COLUMNS)} "  # noqa: S608
+        "FROM work_item_snapshots w LEFT JOIN manual_target_dates m USING (work_item_id) "
+        f"WHERE w.snapshot_date = ? ORDER BY ({_EFFECTIVE_TARGET} IS NULL) DESC, {_EFFECTIVE_TARGET}, "
+        "w.assigned_to_name COLLATE NOCASE, w.work_item_id",
         (snapshot_date,),
     )
     return [dict(r) for r in rows]
@@ -513,6 +541,44 @@ def latest_item_titles(conn: sqlite3.Connection, work_item_ids: Sequence[int]) -
         tuple(work_item_ids),
     )
     return {r["work_item_id"]: dict(r) for r in rows}
+
+
+def manual_target_dates(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
+    """Every target date set from the lead's sheet: ``work_item_id → {target_date, source, updated_at}``."""
+    rows = conn.execute("SELECT work_item_id, target_date, source, updated_at FROM manual_target_dates")
+    return {r["work_item_id"]: dict(r) for r in rows}
+
+
+def latest_ado_target_dates(conn: sqlite3.Connection, work_item_ids: Iterable[int]) -> dict[int, str | None]:
+    """ADO's own target date in the newest snapshot that has each item; ids never synced are absent."""
+    ids = sorted(set(work_item_ids))
+    result: dict[int, str | None] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        marks = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            "SELECT w.work_item_id, w.target_date FROM work_item_snapshots w JOIN ("  # noqa: S608
+            f"SELECT work_item_id, MAX(snapshot_date) AS d FROM work_item_snapshots WHERE work_item_id IN ({marks}) "
+            "GROUP BY work_item_id) latest ON latest.work_item_id = w.work_item_id AND latest.d = w.snapshot_date",
+            tuple(chunk),
+        )
+        result.update({r["work_item_id"]: r["target_date"] for r in rows})
+    return result
+
+
+def save_manual_target_dates(
+    conn: sqlite3.Connection, *, set_dates: Mapping[int, str], clear_ids: Iterable[int], source: str, now: str
+) -> None:
+    """Set or replace sheet dates and remove others. Must run inside :func:`transaction`."""
+    if not conn.in_transaction:
+        raise RuntimeError("save_manual_target_dates() must run inside db.transaction()")
+    conn.executemany(
+        "INSERT INTO manual_target_dates (work_item_id, target_date, source, updated_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (work_item_id) DO UPDATE SET target_date = excluded.target_date, source = excluded.source, "
+        "updated_at = excluded.updated_at",
+        [(wid, day, source, now) for wid, day in sorted(set_dates.items())],
+    )
+    conn.executemany("DELETE FROM manual_target_dates WHERE work_item_id = ?", [(wid,) for wid in sorted(clear_ids)])
 
 
 def member_directory(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:

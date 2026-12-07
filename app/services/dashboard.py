@@ -272,7 +272,7 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
                 f"{_plural(cfg.thresholds.deadline_warning_days, 'working day')}"},
         {"label": "Missing target date", "value": horizon_counts.get(de.HZ_MISSING, 0),
          "status": "serious" if horizon_counts.get(de.HZ_MISSING) else None,
-         "sub": "Fields: " + ", ".join(f.rsplit(".", 1)[-1] for f in cfg.ado.target_date_fields)},
+         "sub": "From the sheet, else ADO: " + ", ".join(f.rsplit(".", 1)[-1] for f in cfg.ado.target_date_fields)},
         {"label": "Unassigned", "value": len(analysis.unassigned_item_ids), "sub": "Active items with no owner"},
     ]
 

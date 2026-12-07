@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑
 
 ---
 
@@ -671,6 +671,71 @@ docker compose exec governance-agent python -m app.cli backup-db && docker compo
   and 10 rows on the clipboard and announced it.
 - [ ] Paste into the team's real activity sheet (manual): check that the column order suits it, or reorder the
   columns after pasting.
+
+## Target dates from a sheet (requested after the weekly summaries)
+
+Goal: most items have no target date in ADO. The lead downloads the active work items as a short CSV, fills the
+Target date column in Excel, and uploads the file; the engine then uses those dates. ADO is never written to (the
+PAT stays read-only).
+
+- [x] **Download** `GET /api/work-items/target-dates` (and `export-target-dates`): the latest snapshot's items, by
+  assignee, with only ID, Title, Type, State, Assigned to and Target date (prefilled with the date in effect).
+  UTF-8 with a BOM; text cells go through `excel_safe()`.
+- [x] **Upload** `POST /api/work-items/target-dates` (raw CSV body, at most 2 MB; no new dependency) and
+  `import-target-dates FILE|-`:
+  - Only the ID and Target date columns are read, found by header name. Comma, semicolon and tab files are
+    accepted, as are UTF-8, Windows-1252 and UTF-16 ("Unicode Text"); an `.xlsx` is refused with instructions.
+  - Dates: ISO, day-first, month-first, two-digit years, month names, a time suffix, and Excel serial numbers.
+    Day-first or month-first comes from the file (one day above 12 settles it; mixing both is refused), otherwise
+    from the new `lead.date_order` (default `DMY`).
+  - All or nothing: any bad row (unreadable or impossible date, year outside 2000–2099, bad ID, the same ID with
+    two dates) refuses the whole file and lists every problem by row. `dry_run` previews.
+  - Per row: a date different from ADO's is saved; the same date as ADO's, or an empty cell, removes the sheet
+    date. Unknown IDs are skipped and reported. An unedited round trip through Excel changes nothing.
+  - Each upload that changes something is recorded in `sync_runs` (`target_dates`) and followed by a drift
+    evaluation of the latest snapshot.
+- [x] **Storage and use**: migration 6 adds `manual_target_dates`. `db.list_work_items` applies it
+  (`target_date_field` = `"Manual"`), so the work items table (marked *from sheet*), the horizon, the missing
+  count, deadline-risk alerts, the digest and check-ins all use it. Snapshots keep ADO's own values.
+- [x] **Dashboard**: a *Target dates sheet* card on the Work items tab with Download, a file picker and
+  *Upload and apply*; problems are listed with `textContent`; counts and the last upload are shown.
+
+Verification:
+
+```bash
+pytest -q tests/test_target_dates.py
+docker build --target test -t dga-test . && docker run --rm dga-test
+docker compose up --build -d
+```
+
+```bash
+curl -fsS -o dates.csv http://127.0.0.1:8080/api/work-items/target-dates
+```
+
+```bash
+curl -fsS -X POST -H 'Content-Type: text/csv' --data-binary @dates.csv "http://127.0.0.1:8080/api/work-items/target-dates?dry_run=true"
+```
+
+**Verification log (target dates sheet)**
+- [x] `pytest -q` gives 251 passed (223 earlier + 28 in `tests/test_target_dates.py`) on Python 3.13 and 3.12.3;
+  `ruff` (E,F,W,I,B,UP,SIM) is clean. The tests cover the export (order, prefill, formula escaping), every date
+  form, file-level day/month detection and the config fallback, other file shapes, every refusal, set / change /
+  clear / unknown / ADO-kept, dry run and all-or-nothing, an unedited Excel round trip, deadline alerts from a
+  sheet date, the routes (413, 400 with problems, 403 cross-site), the dashboard card and the CLI with stdin.
+- [x] The image builds; `docker run --rm --network none dga-test` gives 248 passed and 3 skipped.
+- [x] End-to-end with `docker compose` on a database prepared as schema v5: the container migrated it to v6.
+  - Download: `attachment; filename="target-dates-2026-12-09.csv"`, CRLF and a BOM, formula title escaped.
+  - Excel-style edit, saved as Windows-1252 with day-first dates: the dry run and the upload both reported 2 new
+    and 5 unchanged. The order was detected from the file (`08-01-2027` read as 8 January 2027). Drift was
+    re-evaluated, and `/api/work-items/latest` showed both dates as `Manual`.
+  - The unedited download, re-saved day-first, changed nothing. A bad date returned 400 with the row listed, and
+    a cross-site POST returned 403.
+  - `import-target-dates -` through `docker compose exec` (stdin) saved a date and re-evaluated drift.
+    `export-target-dates` showed it, and `/api/sync/runs` recorded the import. The logs show no errors.
+- [x] In Chromium (Playwright), light and dark, and at 420px wide: Download saved the file through the link; a
+  broken file listed both bad rows and saved nothing; the fixed file saved 2 dates; after reloading, the table
+  marked them *from sheet*. No page overflow; the only console error is the intentional 400.
+- [ ] With the team's real Excel (manual): check the saved CSV format and date format on the lead's machine.
 
 ---
 
