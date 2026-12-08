@@ -23,7 +23,7 @@ python -m app.cli notify [--dry-run]               # digest + member check-ins f
 python -m app.cli run-daily [--dry-run]            # sync → standups → drift → notifier, in order (Phase 4)
 python -m app.cli weekly-report --member EMAIL [--week D] [--format text|csv|json] [--output F]  # weekly summary
 python -m app.cli backup-db [--to F]               # online backup to data/backups/ (never overwrites)
-python -m app.cli export-target-dates [--output F] # work items as a CSV sheet with a Target date column
+python -m app.cli export-target-dates [--output F] # work items as a CSV sheet with the three milestone date columns
 python -m app.cli import-target-dates F|- [--dry-run]  # read the edited sheet back (all or nothing)
 python -m app.cli check-config                     # validate YAML (exit 1 on any guardrail violation)
 python -m app.cli check-tls                        # diagnose HTTPS trust (corporate proxy / antivirus)
@@ -112,10 +112,15 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
   member's standup lines and action items; excluded members have none.
   CSV/TSV cells go through `excel_safe()` (a leading `= + - @` gets `'`). The engine never emails a summary: the
   page offers copy, CSV, print and a `mailto:` link for the lead's own mail client.
-- Target dates from the lead's sheet (`app/services/target_dates.py`, table `manual_target_dates`) are applied
-  only when work items are read, in `db.list_work_items` (`target_date_field` = `"Manual"`); ADO snapshots are
-  never edited and nothing is written to ADO. An upload is validated whole before anything is saved; a date equal
-  to ADO's or an empty cell removes the sheet date. Only the ID and Target date columns are read.
+- Milestone dates (Dev complete, QA automation, QA sign-off) from the lead's sheet (`app/services/target_dates.py`,
+  table `manual_milestone_dates`) are applied only when work items are read, in `db.list_work_items`: QA sign-off
+  becomes `target_date` (`target_date_field` = `"Manual"`, else ADO's own date) and the other two become
+  `dev_complete_date` / `qa_automation_date`. ADO snapshots are never edited and nothing is written to ADO. An
+  upload is validated whole before anything is saved; an empty cell (or, for QA sign-off, ADO's own date) removes a
+  sheet date, and only the ID column and the milestone columns present in the file are read.
+- An item's stage comes only from its ADO state through `ado.milestone_states` (`app/services/milestones.py`);
+  never infer it from dates or standups. Deadline risk checks only the milestones the item has not reached, one
+  alert per item, and its summary names the stage (`delta_engine.milestone_alert`).
 - The scheduler is built only when `schedule.enabled`, started and stopped in the app lifespan, and runs the same
   service functions as the CLI and the routes. A `null` cron leaves that job out.
 - The dashboard is published on `127.0.0.1` only by default, because it shows

@@ -33,7 +33,13 @@ ado:
     qa_work_item_types: ["Test Case", "Test Plan", "Test Suite"]
     dev_work_item_types: ["Task", "User Story", "Product Backlog Item", "Feature"]
   committed_states: ["Active", "Committed", "In Progress", "Doing"]   # Phase 2: stall detection
-  closing_states: ["Resolved"]                                        # Phase 2: deadline-risk exemption
+  closing_states: ["Resolved"]                                        # workload chart: shown as "Closing"
+  milestone_states:                      # which ADO states show a milestone is reached (case-insensitive)
+    dev_complete: ["Resolved"]           # e.g. ["Resolved", "Dev Complete", "Ready for QA", "In QA"]
+    qa_automation: []                    # e.g. ["Automation Done", "Ready for Sign-off"]
+    qa_signoff: []                       # e.g. ["Signed Off"]; closed items leave the board anyway
+    # A state listed for a later milestone counts for the earlier ones; any other state is still in Dev.
+    # The item's stage is the first milestone not yet reached: Dev, QA automation or QA sign-off.
   api_version: "7.1"
 
 # -----------------------------------------------------------------------------

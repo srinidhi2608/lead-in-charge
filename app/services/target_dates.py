@@ -1,21 +1,24 @@
-"""Target dates from a sheet: export the active work items as CSV, then read the lead's edited copy back.
+"""Milestone dates from a sheet: export the active work items as CSV, then read the lead's edited copy back.
 
-ADO often has no target date on a work item. The lead downloads the latest snapshot's items as a short CSV
-(ID, title, type, state, assignee, target date), fills in the Target date column in Excel, saves it as CSV and
-uploads it. The dates are stored locally in ``manual_target_dates``. ``db.list_work_items`` applies them, so they
-take precedence over ADO's own target-date fields everywhere the engine uses a target date: the dashboard, the
-delivery horizon, deadline-risk alerts, the digest and check-ins. ADO itself is never changed.
+ADO often has no target date on a work item, and never one per delivery stage. The lead downloads the latest
+snapshot's items as a short CSV (ID, title, type, state, assignee and three date columns: Dev complete, QA
+automation, QA sign-off), fills in the dates in Excel, saves the file as CSV and uploads it. The dates are stored
+locally in ``manual_milestone_dates`` and applied by ``db.list_work_items``. QA sign-off is the delivery date: it
+takes precedence over ADO's own target-date fields wherever the engine uses a target date (the delivery horizon,
+the digest, check-ins), and all three drive the stage-aware deadline alerts. ADO itself is never changed.
 
-An upload is all or nothing: if any row has a problem, nothing is saved and every problem is listed. For each row:
+An upload is all or nothing: if any row has a problem, nothing is saved and every problem is listed. For each cell:
 
-- a date that differs from ADO's sets or replaces the sheet date;
-- the same date as ADO's, or an empty cell, removes the sheet date (ADO's own date, if any, applies again);
+- a date sets or replaces the sheet date of that milestone;
+- an empty cell removes it; for QA sign-off, so does the same date as ADO's (ADO's own date applies again);
 - an ID that was never synced is skipped and reported.
 
-Only the ID and Target date columns are read. Excel re-saves dates in the computer's own format, so day-first,
-month-first, ISO, month-name and serial-number dates are all accepted. Day-first versus month-first is decided
-from the file (one date with a day above 12 settles it); when nothing in the file settles it, ``lead.date_order``
-does.
+Only the ID column and the milestone columns are read, and only the milestone columns present in the file: a file
+with just a QA sign-off column (or the older single "Target date" column, read as QA sign-off) leaves the Dev
+complete and QA automation dates as they were. In a row, the dates must run in order (Dev complete, then QA
+automation, then QA sign-off). Excel re-saves dates in the computer's own format, so day-first, month-first, ISO,
+month-name and serial-number dates are all accepted. Day-first versus month-first is decided from the file (one date
+with a day above 12 settles it); when nothing in the file settles it, ``lead.date_order`` does.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from __future__ import annotations
 import csv
 import io
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -31,16 +34,25 @@ from typing import Any
 
 from app import db
 from app.config import AppConfig
+from app.services import milestones as ms
 from app.services.weekly_report import excel_safe
 
 RUN_TYPE = "target_dates"
-EXPORT_COLUMNS = ("ID", "Title", "Type", "State", "Assigned to", "Target date")
+EXPORT_COLUMNS = ("ID", "Title", "Type", "State", "Assigned to", *(label for _, label in ms.MILESTONES))
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 MAX_PROBLEMS = 50
 MIN_YEAR, MAX_YEAR = 2000, 2099
 
 _ID_HEADERS = {"id", "work item", "work item id", "workitem id", "work item #", "#"}
-_DATE_HEADERS = {"target date", "targetdate", "target"}
+# Header text (lower case, punctuation as spaces, a leading "date of" and a trailing "date" removed) → milestone.
+_MILESTONE_HEADERS = {
+    **dict.fromkeys(("dev complete", "dev completed", "dev completion", "development complete",
+                     "development completed", "dev done", "dev"), ms.MS_DEV),
+    **dict.fromkeys(("qa automation", "qa automation complete", "qa automation done", "automation",
+                     "automation complete", "automation done", "test automation"), ms.MS_AUTOMATION),
+    **dict.fromkeys(("qa sign off", "qa signoff", "qa signed off", "sign off", "signoff", "qa sign off complete",
+                     "target", "targetdate", "delivery"), ms.MS_SIGNOFF),
+}
 _MONTHS = {name: i for i, names in enumerate((
     (), ("jan", "january"), ("feb", "february"), ("mar", "march"), ("apr", "april"), ("may",), ("jun", "june"),
     ("jul", "july"), ("aug", "august"), ("sep", "sept", "september"), ("oct", "october"), ("nov", "november"),
@@ -70,17 +82,24 @@ class SheetError(ValueError):
 # =========================================================================== export
 
 
-def export_rows(conn: Any, snapshot_date: str) -> list[dict[str, Any]]:
-    """The snapshot's work items, by assignee then ID, with the target date currently in effect."""
+def export_rows(conn: Any, cfg: AppConfig, snapshot_date: str) -> list[dict[str, Any]]:
+    """The snapshot's work items, by assignee then ID, with the milestone dates currently in effect."""
     items = db.list_work_items(conn, snapshot_date)
     items.sort(key=lambda i: (i["assigned_to_name"] is None, (i["assigned_to_name"] or "").casefold(),
                               i["work_item_id"]))
-    return [{
-        "work_item_id": i["work_item_id"], "title": i["title"], "work_item_type": i["work_item_type"],
-        "state": i["state"], "assigned_to": i["assigned_to_name"] or "Unassigned", "target_date": i["target_date"],
-        "target_date_source": "sheet" if i["target_date_field"] == db.MANUAL_TARGET_FIELD
-        else ("ado" if i["target_date"] else None),
-    } for i in items]
+    rows = []
+    for i in items:
+        stage = ms.item_stage(i["state"], cfg.ado.milestone_states)
+        rows.append({
+            "work_item_id": i["work_item_id"], "title": i["title"], "work_item_type": i["work_item_type"],
+            "state": i["state"], "assigned_to": i["assigned_to_name"] or "Unassigned",
+            "stage": stage, "stage_label": ms.STAGE_LABELS[stage],
+            ms.MS_DEV: i["dev_complete_date"], ms.MS_AUTOMATION: i["qa_automation_date"],
+            ms.MS_SIGNOFF: i["target_date"],
+            "qa_signoff_source": "sheet" if i["target_date_field"] == db.MANUAL_TARGET_FIELD
+            else ("ado" if i["target_date"] else None),
+        })
+    return rows
 
 
 def render_export_csv(rows: Iterable[Mapping[str, Any]]) -> str:
@@ -90,8 +109,9 @@ def render_export_csv(rows: Iterable[Mapping[str, Any]]) -> str:
     writer.writerow(EXPORT_COLUMNS)
     for r in rows:
         writer.writerow([r["work_item_id"], excel_safe(r["title"]), excel_safe(r["work_item_type"]),
-                         excel_safe(r["state"]), excel_safe(r["assigned_to"]), r["target_date"] or ""])
-    return "﻿" + buffer.getvalue()
+                         excel_safe(r["state"]), excel_safe(r["assigned_to"]),
+                         *(r[key] or "" for key in ms.MILESTONE_KEYS)])
+    return "\ufeff" + buffer.getvalue()
 
 
 def export_filename(snapshot_date: str) -> str:
@@ -158,13 +178,14 @@ def parse_date(raw: str) -> _Parsed:
 class SheetRow:
     line: int
     work_item_id: int
-    raw_date: str
-    target_date: str | None = None
+    raw: dict[str, str]  # milestone → the cell as typed, for the milestone columns in the file
+    dates: dict[str, str | None] = field(default_factory=dict)  # milestone → ISO date, None for an empty cell
 
 
 @dataclass
 class Sheet:
     rows: list[SheetRow]
+    columns: list[str]  # the milestone columns found in the file, in milestone order
     date_order: str | None  # the order used for ambiguous dates, if the file had any
     date_order_reason: str | None
 
@@ -185,7 +206,14 @@ def _delimiter(text: str) -> str:
 
 
 def _header_key(cell: str) -> str:
-    return " ".join(cell.strip().lstrip("﻿'").lower().replace("_", " ").split())
+    text = re.sub(r"\(.*?\)", " ", cell.strip().lstrip("﻿'").lower())  # "QA sign-off (YYYY-MM-DD)"
+    return " ".join(re.sub(r"[_\-/.:]+", " ", text).split())
+
+
+def _milestone_of(header: str) -> str | None:
+    key = re.sub(r"^(?:date of|date for|date)\s+", "", header)
+    key = re.sub(r"\s+dates?$", "", key)
+    return _MILESTONE_HEADERS.get(key)
 
 
 def _work_item_id(cell: str) -> int | None:
@@ -195,51 +223,71 @@ def _work_item_id(cell: str) -> int | None:
     return None
 
 
+def _cells_key(row: SheetRow) -> dict[str, str]:
+    return {m: " ".join(v.split()).casefold() for m, v in row.raw.items()}
+
+
+def _cell(cells: Sequence[str], index: int) -> str:
+    return cells[index] if index < len(cells) else ""
+
+
 def read_sheet(data: bytes, *, default_order: str) -> Sheet:
-    """Parse an uploaded sheet into ``(work item, target date)`` rows, or raise :class:`SheetError`."""
+    """Parse an uploaded sheet into ``(work item, milestone dates)`` rows, or raise :class:`SheetError`."""
     if not data.strip():
         raise SheetError("The file is empty.")
     if data[:4] == b"PK\x03\x04":
         raise SheetError("This looks like an Excel workbook (.xlsx). In Excel use File > Save As > "
                          "CSV UTF-8 (Comma delimited) and upload the .csv file.")
     text = _decode(data)
-    table = [row for row in csv.reader(io.StringIO(text, newline=""), delimiter=_delimiter(text))]
+    table = list(csv.reader(io.StringIO(text, newline=""), delimiter=_delimiter(text)))
     start = next((i for i, row in enumerate(table) if any(c.strip() for c in row)), None)
     if start is None:
         raise SheetError("The file is empty.")
-    header = [_header_key(c) for c in table[start]]
-    id_col = next((i for i, h in enumerate(header) if h in _ID_HEADERS), None)
-    date_col = next((i for i, h in enumerate(header) if h in _DATE_HEADERS), None)
-    if id_col is None or date_col is None:
-        raise SheetError("The first row must be the header, with an 'ID' column and a 'Target date' column "
-                         "(download the sheet again to get the right columns).")
+    header = table[start]
+    keys = [_header_key(c) for c in header]
+    id_col = next((i for i, h in enumerate(keys) if h in _ID_HEADERS), None)
+    found: dict[str, list[int]] = {}
+    for i, h in enumerate(keys):
+        if (milestone := _milestone_of(h)) is not None:
+            found.setdefault(milestone, []).append(i)
+    if id_col is None or not found:
+        raise SheetError("The first row must be the header, with an 'ID' column and at least one of the "
+                         "'Dev complete', 'QA automation' and 'QA sign-off' columns (download the sheet again to get "
+                         "the right columns).")
+    twice = [f"{ms.MILESTONE_LABELS[m]} ({' and '.join(repr(header[i].strip()) for i in cols)})"
+             for m, cols in found.items() if len(cols) > 1]
+    if twice:
+        raise SheetError("Two columns are read as the same milestone: " + "; ".join(twice)
+                         + ". Keep one of them and upload the file again.")
+    columns = [m for m in ms.MILESTONE_KEYS if m in found]
+    col_of = {m: found[m][0] for m in columns}
 
     problems: list[str] = []
     rows: list[SheetRow] = []
-    parsed: dict[int, _Parsed] = {}
+    parsed: dict[tuple[int, str], _Parsed] = {}
     seen: dict[int, SheetRow] = {}
-    for offset, cells in enumerate(table[start + 1:], start=start + 2):
+    for line, cells in enumerate(table[start + 1:], start=start + 2):
         if not any(c.strip() for c in cells):
             continue
-        id_cell = cells[id_col] if id_col < len(cells) else ""
-        raw = (cells[date_col] if date_col < len(cells) else "").strip()
+        id_cell = _cell(cells, id_col)
         wid = _work_item_id(id_cell)
         if wid is None:
-            problems.append(f"Row {offset}: {id_cell.strip()!r} is not a work item ID.")
+            problems.append(f"Row {line}: {id_cell.strip()!r} is not a work item ID.")
             continue
-        row = SheetRow(offset, wid, raw)
-        if raw:
-            parsed[offset] = parse_date(raw)
-            if parsed[offset].error:
-                problems.append(f"Row {offset} (#{wid}): {raw!r} is {parsed[offset].error}.")
+        row = SheetRow(line, wid, {m: _cell(cells, col_of[m]).strip() for m in columns})
+        for m, raw in row.raw.items():
+            if raw:
+                p = parsed[(line, m)] = parse_date(raw)
+                if p.error:
+                    problems.append(f"Row {line} (#{wid}, {ms.MILESTONE_LABELS[m]}): {raw!r} is {p.error}.")
         if wid in seen:
-            if _header_key(seen[wid].raw_date) != _header_key(raw):
-                problems.append(f"Row {offset}: #{wid} is also on row {seen[wid].line} with a different date.")
+            if _cells_key(seen[wid]) != _cells_key(row):
+                problems.append(f"Row {line}: #{wid} is also on row {seen[wid].line} with different dates.")
             continue
         seen[wid] = row
         rows.append(row)
 
-    votes = {p.vote: line for line, p in parsed.items() if p.vote}
+    votes = {p.vote: line for (line, _), p in parsed.items() if p.vote}
     order, reason = None, None
     if len(votes) > 1:
         problems.append(f"The file mixes day-first and month-first dates (row {votes['DMY']} is day-first, row "
@@ -251,36 +299,47 @@ def read_sheet(data: bytes, *, default_order: str) -> Sheet:
         else:
             order, reason = default_order, "from lead.date_order, as no date in the file settles it"
     for row in rows:
-        p = parsed.get(row.line)
-        if p is None or p.error:
-            continue
-        value = p.value or (p.day_first if order == "DMY" else p.month_first)
-        if value is None:
-            continue
-        if not MIN_YEAR <= value.year <= MAX_YEAR:
-            problems.append(f"Row {row.line} (#{row.work_item_id}): {row.raw_date!r} is outside "
-                            f"{MIN_YEAR}–{MAX_YEAR}.")
-            continue
-        row.target_date = value.isoformat()
+        for m in columns:
+            row.dates[m] = None
+            p = parsed.get((row.line, m))
+            if p is None or p.error:
+                continue
+            value = p.value or (p.day_first if order == "DMY" else p.month_first)
+            if value is None:
+                continue
+            if not MIN_YEAR <= value.year <= MAX_YEAR:
+                problems.append(f"Row {row.line} (#{row.work_item_id}, {ms.MILESTONE_LABELS[m]}): "
+                                f"{row.raw[m]!r} is outside {MIN_YEAR}–{MAX_YEAR}.")
+                continue
+            row.dates[m] = value.isoformat()
+        dated = [(m, d) for m, d in row.dates.items() if d]
+        for (first, a), (then, b) in zip(dated, dated[1:], strict=False):
+            if a > b:
+                problems.append(f"Row {row.line} (#{row.work_item_id}): {ms.MILESTONE_LABELS[first]} {a} is after "
+                                f"{ms.MILESTONE_LABELS[then]} {b}; the dates must run Dev complete, QA automation, "
+                                "QA sign-off.")
     if problems:
         shown = problems[:MAX_PROBLEMS]
         if len(problems) > MAX_PROBLEMS:
             shown.append(f"…and {len(problems) - MAX_PROBLEMS} more.")
         raise SheetError("Nothing was saved: fix these rows and upload the file again.", shown)
-    return Sheet(rows=rows, date_order=order, date_order_reason=reason)
+    return Sheet(rows=rows, columns=columns, date_order=order, date_order_reason=reason)
 
 
 # =========================================================================== import
 
 
+Key = tuple[int, str]  # (work item, milestone)
+
+
 @dataclass
 class ImportPlan:
-    set: dict[int, str] = field(default_factory=dict)  # new sheet dates
-    changed: dict[int, tuple[str, str]] = field(default_factory=dict)  # old → new sheet date
-    cleared: dict[int, str] = field(default_factory=dict)  # sheet date removed (old value)
-    unchanged: int = 0
+    set: dict[Key, str] = field(default_factory=dict)  # new sheet dates
+    changed: dict[Key, tuple[str, str]] = field(default_factory=dict)  # old → new sheet date
+    cleared: dict[Key, str] = field(default_factory=dict)  # sheet date removed (old value)
+    unchanged: int = 0  # cells
     unknown: list[int] = field(default_factory=list)  # IDs never synced: skipped
-    ado_kept: dict[int, str] = field(default_factory=dict)  # left empty, but ADO has its own date
+    ado_kept: dict[int, str] = field(default_factory=dict)  # QA sign-off left empty, but ADO has its own date
 
     @property
     def changes(self) -> int:
@@ -289,26 +348,36 @@ class ImportPlan:
 
 def plan_import(conn: Any, sheet: Sheet) -> ImportPlan:
     ado = db.latest_ado_target_dates(conn, (r.work_item_id for r in sheet.rows))
-    manual = {wid: m["target_date"] for wid, m in db.manual_target_dates(conn).items()}
+    stored = db.manual_milestone_dates(conn)
     plan = ImportPlan()
     for row in sheet.rows:
         wid = row.work_item_id
         if wid not in ado:
             plan.unknown.append(wid)
             continue
-        wanted = row.target_date if row.target_date and row.target_date != ado[wid] else None
-        current = manual.get(wid)
-        if wanted == current:
-            plan.unchanged += 1
-            if wanted is None and not row.target_date and ado[wid]:
-                plan.ado_kept[wid] = ado[wid]
-        elif wanted is None:
-            plan.cleared[wid] = current
-        elif current is None:
-            plan.set[wid] = wanted
-        else:
-            plan.changed[wid] = (current, wanted)
+        for m in sheet.columns:
+            value = row.dates.get(m)
+            wanted = value
+            if m == ms.MS_SIGNOFF and value == ado[wid]:
+                wanted = None  # the same as ADO's own date: nothing to keep in the sheet
+            current = (stored.get(wid, {}).get(m) or {}).get("target_date")
+            if wanted == current:
+                plan.unchanged += 1
+                if m == ms.MS_SIGNOFF and wanted is None and not value and ado[wid]:
+                    plan.ado_kept[wid] = ado[wid]
+            elif wanted is None:
+                plan.cleared[(wid, m)] = current
+            elif current is None:
+                plan.set[(wid, m)] = wanted
+            else:
+                plan.changed[(wid, m)] = (current, wanted)
     return plan
+
+
+def _entries(values: Mapping[Key, Any], build: Callable[[Any], dict[str, Any]]) -> list[dict[str, Any]]:
+    order = {m: i for i, m in enumerate(ms.MILESTONE_KEYS)}
+    return [{"id": wid, "milestone": m, "milestone_label": ms.MILESTONE_LABELS[m], **build(v)}
+            for (wid, m), v in sorted(values.items(), key=lambda kv: (kv[0][0], order[kv[0][1]]))]
 
 
 def import_sheet(cfg: AppConfig, db_path: str | Path, data: bytes, *, source: str, dry_run: bool = False,
@@ -324,9 +393,11 @@ def import_sheet(cfg: AppConfig, db_path: str | Path, data: bytes, *, source: st
         result = {
             "dry_run": dry_run,
             "rows": len(sheet.rows),
-            "set": [{"id": wid, "target_date": d} for wid, d in sorted(plan.set.items())],
-            "changed": [{"id": wid, "from": old, "to": new} for wid, (old, new) in sorted(plan.changed.items())],
-            "cleared": [{"id": wid, "from": old} for wid, old in sorted(plan.cleared.items())],
+            "columns": sheet.columns,
+            "column_labels": [ms.MILESTONE_LABELS[m] for m in sheet.columns],
+            "set": _entries(plan.set, lambda d: {"target_date": d}),
+            "changed": _entries(plan.changed, lambda v: {"from": v[0], "to": v[1]}),
+            "cleared": _entries(plan.cleared, lambda d: {"from": d}),
             "unchanged": plan.unchanged,
             "unknown_ids": sorted(plan.unknown),
             "ado_kept": [{"id": wid, "target_date": d} for wid, d in sorted(plan.ado_kept.items())],
@@ -337,13 +408,14 @@ def import_sheet(cfg: AppConfig, db_path: str | Path, data: bytes, *, source: st
         if not dry_run and plan.changes:
             with db.transaction(conn):
                 run_id = db.start_run(conn, RUN_TYPE, db.latest_snapshot_date(conn), stamp)
-                db.save_manual_target_dates(
-                    conn, set_dates={**plan.set, **{wid: new for wid, (_, new) in plan.changed.items()}},
-                    clear_ids=plan.cleared, source=source, now=stamp)
+                db.save_milestone_dates(
+                    conn, set_dates={**plan.set, **{k: new for k, (_, new) in plan.changed.items()}},
+                    clear=plan.cleared, source=source, now=stamp)
                 db.finish_run(conn, run_id, status="success", finished_at=stamp, summary={
                     "source": source, "set": len(plan.set), "changed": len(plan.changed),
-                    "cleared": len(plan.cleared), "unknown": len(plan.unknown)})
-        result["sheet_dates_total"] = len(db.manual_target_dates(conn))
+                    "cleared": len(plan.cleared), "unknown": len(plan.unknown),
+                    "columns": result["column_labels"]})
+        result["sheet_dates_total"] = sum(len(v) for v in db.manual_milestone_dates(conn).values())
     return result
 
 
@@ -351,12 +423,16 @@ def describe(result: Mapping[str, Any]) -> str:
     """One line for the CLI and the dashboard."""
     verb = "Would save" if result["dry_run"] else "Saved"
     parts = [f"{verb}: {len(result['set'])} new, {len(result['changed'])} changed, "
-             f"{len(result['cleared'])} removed sheet date(s); {result['unchanged']} unchanged"]
+             f"{len(result['cleared'])} removed date(s); {result['unchanged']} unchanged"]
+    labels = result["column_labels"]
+    if len(labels) < len(ms.MILESTONE_KEYS):
+        others = [label for _, label in ms.MILESTONES if label not in labels]
+        parts.append(f"columns read: {', '.join(labels)} ({' and '.join(others)} left as they were)")
     if result["unknown_ids"]:
         parts.append(f"{len(result['unknown_ids'])} unknown ID(s) skipped: "
                      + ", ".join(f"#{i}" for i in result["unknown_ids"][:10]))
     if result["ado_kept"]:
-        parts.append(f"{len(result['ado_kept'])} empty cell(s) keep ADO's own date")
+        parts.append(f"{len(result['ado_kept'])} empty QA sign-off cell(s) keep ADO's own date")
     if result["date_order"]:
         parts.append(f"dates read as {'day-first' if result['date_order'] == 'DMY' else 'month-first'} "
                      f"({result['date_order_reason']})")

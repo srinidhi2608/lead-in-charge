@@ -17,6 +17,7 @@ from typing import Any, Literal
 from app import db
 from app.config import AppConfig
 from app.services import delta_engine as de
+from app.services import milestones as ms
 from app.services import reconciler as rc
 from app.services import weekly_report as wr
 from app.services.notifier import RUN_TYPE as NOTIFIER_RUN_TYPE
@@ -26,6 +27,9 @@ from app.services.sync_service import RUN_TYPE as SYNC_RUN_TYPE
 # Status colour role (icon + label, never colour alone) for each severity and horizon bucket.
 SEVERITY_STATUS = {de.SEVERITY_HIGH: "critical", de.SEVERITY_MEDIUM: "warning", de.SEVERITY_LOW: "warning"}
 HORIZON_STATUS = {de.HZ_OVERDUE: "critical", de.HZ_DUE_SOON: "warning", de.HZ_MISSING: "serious"}
+# Stage drift status and milestone status → status colour role (None = neutral text, no colour).
+DRIFT_STATUS = {ms.LATE: "critical", ms.AT_RISK: "warning", ms.NO_DATE: "serious", ms.DONE: "good", ms.ON_TRACK: None}
+MILESTONE_STATUS = {ms.LATE: "critical", ms.AT_RISK: "warning", ms.REACHED: "good"}
 ALERT_FILTERS = (("any", "Any alert"), ("none", "No alerts"), (de.ALERT_STALL, "Stall"),
                  (de.ALERT_DEADLINE, "Deadline risk"), ("silent_slippage", "Silent slippage"))
 # Standup reconciliation status → (status colour role, label); always rendered with an icon.
@@ -63,13 +67,14 @@ MEETING_STATE = {
                                                        "emails with the Team tab."),
 }
 
-SortKey = Literal["id", "title", "type", "state", "assignee", "remaining", "target", "idle", "alerts"]
+SortKey = Literal["id", "title", "type", "state", "assignee", "stage", "remaining", "target", "idle", "alerts"]
 SORT_KEYS = {
     "id": lambda r: r["work_item_id"],
     "title": lambda r: r["title"].casefold(),
     "type": lambda r: r["work_item_type"].casefold(),
     "state": lambda r: r["state"].casefold(),
     "assignee": lambda r: (r["assigned_to_name"] or "").casefold(),
+    "stage": lambda r: r["insight"]["stage_sort"],
     "remaining": lambda r: r["remaining_work"],
     "target": lambda r: r["target_date"],
     "idle": lambda r: r["insight"]["idle_working_days"],
@@ -89,6 +94,18 @@ def target_note(horizon: str, working_days: int | None) -> str:
     if working_days == 0:
         return "due today"
     return f"in {_plural(working_days, 'working day')}"
+
+
+def milestone_note(check: de.MilestoneCheck) -> str:
+    """'2 working days late', 'due today', 'in 3 working days', 'reached' or '' (no date)."""
+    days = check.working_days
+    if check.status == ms.REACHED:
+        return "reached"
+    if days is None:
+        return ""
+    if check.status == ms.LATE:
+        return f"{_plural(-days, 'working day')} late" if days else "late"
+    return "due today" if days == 0 else f"in {_plural(days, 'working day')}"
 
 
 def decorate_alert(alert: Mapping[str, Any], names: Mapping[str, str], titles: Mapping[int, str]) -> dict[str, Any]:
@@ -127,6 +144,18 @@ def item_rows(
                 "horizon_label": horizon_labels[ins.horizon],
                 "working_days_to_target": ins.working_days_to_target,
                 "target_note": target_note(ins.horizon, ins.working_days_to_target),
+                "stage": ins.stage,
+                "stage_label": ms.STAGE_LABELS[ins.stage],
+                "stage_status": ins.stage_status,
+                "stage_status_label": ms.DRIFT_LABELS[ins.stage_status],
+                "stage_status_role": DRIFT_STATUS[ins.stage_status],
+                # Workflow order, then the worst drift first within a stage.
+                "stage_sort": ms.STAGE_ORDER[ins.stage] * 10 + (9 - ms.DRIFT_RANK[ins.stage_status]),
+                "milestones": [
+                    {**c.to_dict(), "status_label": ms.MILESTONE_STATUS_LABELS[c.status],
+                     "role": MILESTONE_STATUS.get(c.status), "note": milestone_note(c)}
+                    for c in ins.milestones
+                ],
                 "idle_working_days": ins.idle_working_days,
                 "last_activity": ins.last_activity,
                 "unchanged_snapshots": ins.unchanged_snapshots,
@@ -152,6 +181,8 @@ def filter_items(
     horizon: str | None = None,
     alert: str | None = None,
     q: str | None = None,
+    stage: str | None = None,
+    drift: str | None = None,
 ) -> list[dict[str, Any]]:
     """Case-insensitive filters shared by the API (the dashboard applies the same ones client-side)."""
 
@@ -164,6 +195,10 @@ def filter_items(
         if assignee and r["assignee_key"] != assignee.lower():
             return False
         if horizon and ins["horizon"] != horizon:
+            return False
+        if stage and ins["stage"] != stage:
+            return False
+        if drift and ins["stage_status"] != drift:
             return False
         if alert == "any" and not ins["alerts"]:
             return False
@@ -257,6 +292,10 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
     )
     roles = Counter(m.role for m in analysis.members)
     high = sum(1 for a in alerts if a["severity"] == de.SEVERITY_HIGH)
+    stages = de.stage_summary(analysis.insights.values())
+    late = sum(row[ms.LATE] for row in stages)
+    at_risk = sum(row[ms.AT_RISK] for row in stages)
+    late_parts = [f"{row['label']} {row[ms.LATE]}" for row in stages if row[ms.LATE]]
     kpis = [
         {"label": "Active work items", "value": len(items),
          "sub": (f"+{len(delta.new_items)} new · −{len(delta.removed_items)} closed or left since "
@@ -266,11 +305,9 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
         {"label": "Drift alerts", "value": len(alerts) if evaluated or alerts else "–",
          "status": ("critical" if high else "warning") if alerts else None,
          "sub": _alert_phrase(alerts) if alerts else ("None" if evaluated else "Not evaluated yet")},
-        {"label": "Overdue", "value": horizon_counts.get(de.HZ_OVERDUE, 0),
-         "status": "critical" if horizon_counts.get(de.HZ_OVERDUE) else None,
-         "sub": f"{horizon_counts.get(de.HZ_DUE_SOON, 0)} more due within "
-                f"{_plural(cfg.thresholds.deadline_warning_days, 'working day')}"},
-        {"label": "Missing target date", "value": horizon_counts.get(de.HZ_MISSING, 0),
+        {"label": "Late in a stage", "value": late, "status": "critical" if late else None,
+         "sub": (" · ".join(late_parts) if late_parts else "None late") + f" · {at_risk} more at risk"},
+        {"label": "No QA sign-off date", "value": horizon_counts.get(de.HZ_MISSING, 0),
          "status": "serious" if horizon_counts.get(de.HZ_MISSING) else None,
          "sub": "From the sheet, else ADO: " + ", ".join(f.rsplit(".", 1)[-1] for f in cfg.ado.target_date_fields)},
         {"label": "Unassigned", "value": len(analysis.unassigned_item_ids), "sub": "Active items with no owner"},
@@ -292,6 +329,22 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
         "categories": de.STATE_CATEGORIES,
         "excluded_count": len(analysis.excluded_item_ids),
         "horizon": horizon,
+        "stages": [
+            {**row, "cells": [
+                {"status": status, "label": label, "count": row[status], "role": DRIFT_STATUS[status]}
+                for status, label in ms.DRIFT_STATUSES if status != ms.DONE
+            ]}
+            for row in stages if row["stage"] != ms.STAGE_SIGNED_OFF or row["items"]
+        ],
+        "stage_totals": {"late": late, "at_risk": at_risk},
+        "milestone_labels": ms.MILESTONES,
+        "sheet": {
+            "items": len(items),
+            "dated": {key: sum(1 for r in items if r["insight"]["milestones"][i]["date"])
+                      for i, key in enumerate(ms.MILESTONE_KEYS)},
+            "signoff_from_sheet": sum(1 for r in items if r["target_date_field"] == db.MANUAL_TARGET_FIELD),
+            "undated": sum(1 for r in items if not any(m["date"] for m in r["insight"]["milestones"])),
+        },
         "alerts": alerts,
         "attention": alerts[:6],
         "delta": delta.to_dict(),
@@ -312,6 +365,10 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
             "assignees": assignees,
             "has_unassigned": bool(analysis.unassigned_item_ids),
             "horizons": de.horizon_labels(cfg.thresholds.deadline_warning_days),
+            "stages": [(key, label) for key, label in ms.STAGES
+                       if key != ms.STAGE_SIGNED_OFF or any(r["insight"]["stage"] == key for r in items)],
+            "drift": [(key, label) for key, label in ms.DRIFT_STATUSES
+                      if key != ms.DONE or any(r["insight"]["stage_status"] == key for r in items)],
             "alerts": ALERT_FILTERS,
             "alert_types": sorted({(a["type"], a["type_label"]) for a in alerts}),
             "alert_members": sorted({(a["member_email"] or "unassigned", a["member_name"]) for a in alerts},

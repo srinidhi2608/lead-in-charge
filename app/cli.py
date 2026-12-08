@@ -78,11 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
     weekly.add_argument("--format", choices=("text", "csv", "json"), default="text")
     weekly.add_argument("--output", type=Path, metavar="PATH", help="Write to this file instead of standard output")
     export_td = sub.add_parser(
-        "export-target-dates", help="Write the latest work items as a CSV sheet with a Target date column to fill in",
+        "export-target-dates",
+        help="Write the latest work items as a CSV sheet with Dev complete, QA automation and QA sign-off columns",
     )
     export_td.add_argument("--output", type=Path, metavar="PATH", help="CSV file to write (default: stdout)")
     import_td = sub.add_parser(
-        "import-target-dates", help="Read target dates from an edited sheet (CSV) and refresh drift alerts",
+        "import-target-dates", help="Read milestone dates from an edited sheet (CSV) and refresh drift alerts",
     )
     import_td.add_argument("file", metavar="FILE", help="The edited CSV file, or - to read it from stdin")
     import_td.add_argument("--dry-run", action="store_true", help="Check the file and show the changes; save nothing")
@@ -175,14 +176,14 @@ def weekly_report(cfg: AppConfig, db_path: str, *, member: str, week: str | None
     return 0
 
 
-def export_target_dates(db_path: str, output: Path | None) -> int:
+def export_target_dates(cfg: AppConfig, db_path: str, output: Path | None) -> int:
     db.init_db(db_path)
     with db.session(db_path) as conn:
         snapshot_date = db.latest_snapshot_date(conn)
         if snapshot_date is None:
             print("EXPORT FAILED: no ADO snapshot yet; run sync-ado first.", file=sys.stderr)
             return 2
-        rows = td.export_rows(conn, snapshot_date)
+        rows = td.export_rows(conn, cfg, snapshot_date)
     rendered = td.render_export_csv(rows)
     if output:
         output.write_text(rendered, encoding="utf-8", newline="")
@@ -313,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if summary.status == "success" else 2
 
     if args.command == "export-target-dates":
-        return export_target_dates(db_path, args.output)
+        return export_target_dates(cfg, db_path, args.output)
 
     if args.command == "import-target-dates":
         return import_target_dates(cfg, db_path, args.file, dry_run=args.dry_run)

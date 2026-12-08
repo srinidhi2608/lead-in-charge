@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑ · Stage milestones ☑
 
 ---
 
@@ -736,6 +736,71 @@ curl -fsS -X POST -H 'Content-Type: text/csv' --data-binary @dates.csv "http://1
   broken file listed both bad rows and saved nothing; the fixed file saved 2 dates; after reloading, the table
   marked them *from sheet*. No page overflow; the only console error is the intentional 400.
 - [ ] With the team's real Excel (manual): check the saved CSV format and date format on the lead's machine.
+
+
+---
+
+## Milestone dates and stage drift (requested after the target dates sheet)
+
+Goal: the single target date becomes three planned dates per work item (Dev complete, QA automation, QA sign-off).
+The sheet carries all three, the dashboard shows them, and the engine says in which stage an item is drifting.
+
+- [x] **Stage from ADO state**: new `ado.milestone_states` (`dev_complete` default `[Resolved]`, `qa_automation`
+  and `qa_signoff` empty). A state listed for a later milestone counts for the earlier ones; a state may be listed
+  under one milestone only (refused at config load). Stages: Dev, QA automation, QA sign-off, Signed off
+  (`app/services/milestones.py`). Nothing infers a stage from dates or standups.
+- [x] **Storage**: migration 7 adds `manual_milestone_dates` (one row per item and milestone), copies the
+  migration-6 dates in as QA sign-off and drops `manual_target_dates`. `db.list_work_items` exposes
+  `dev_complete_date`, `qa_automation_date` and keeps `target_date` as QA sign-off (the sheet's, else ADO's).
+- [x] **Sheet**: columns ID, Title, Type, State, Assigned to, Dev complete, QA automation, QA sign-off. Only the
+  milestone columns in the file are read (the old *Target date* column is read as QA sign-off); header names are
+  flexible; two columns for one milestone, or dates out of order in a row, refuse the file. An empty cell clears
+  that milestone; for QA sign-off, ADO's own date also clears it. Problems name the row and the column.
+- [x] **Drift**: `delta_engine.check_milestones` gives each item its stage, a status per milestone (reached, late,
+  at risk, on track, no date) and a drift status (the worst of the milestones ahead). Deadline risk now checks
+  every milestone not yet reached: high when one has passed, medium within `deadline_warning_days`. The summary
+  names the stage, e.g. *Drifting in QA automation: QA automation was due …; QA sign-off (…) has passed too*.
+  `closing_states` no longer exempts an item (it only labels the workload chart): a Resolved item is in QA.
+  The digest adds `stages`, `counts.late` and `counts.at_risk`, and a *Stage drift* line in Markdown and HTML.
+- [x] **Dashboard and API**: Overview *Stage drift* table (items per stage: late, at risk, on track, no date;
+  each count links to the filtered list); KPI *Late in a stage*; work items table with a Stage column (status with
+  icon and label) and a column per milestone date (late / at risk / reached notes); Stage and Drift filters
+  (kept in the URL). `/api/work-items/latest` takes `stage`, `drift` and `sort=stage`.
+
+Verification:
+
+```bash
+pytest -q tests/test_milestones.py tests/test_target_dates.py tests/test_phase2_drift.py
+docker build --target test -t dga-test . && docker run --rm dga-test
+docker compose up --build -d
+```
+
+```bash
+curl -fsS "http://127.0.0.1:8080/api/work-items/latest?drift=late"
+```
+
+**Verification log (stage milestones)**
+- [x] `pytest -q` gives 260 passed on Python 3.13 and 3.12.3 (7 new in `tests/test_milestones.py`; the sheet tests
+  rewritten for three columns, 30 now; the deadline tests updated for stage-aware wording, with Resolved items now
+  checked). `ruff` (E,F,W,I,B,UP,SIM) is clean.
+- [x] The image builds; `docker run --rm --network none dga-test` gives 257 passed and 3 skipped.
+- [x] End-to-end with `docker compose` on the schema-v6 database from the target-dates run (two single target
+  dates stored): the container migrated it to v7 and both dates became QA sign-off dates; the old table is gone.
+  - Download: the three date columns, sign-off prefilled, formula title escaped.
+  - An Excel-style edit (Windows-1252, day-first dates) saved 6 new dates; the order was detected from the file.
+    `/api/work-items/latest` showed #101 (Resolved) in QA automation and late, #103 late in Dev, #104 and #105
+    at risk in Dev; `?drift=late` returned [101, 103]; the alerts read *Drifting in QA automation: QA automation
+    was due 2026-12-07, 2 working days ago; still Resolved*.
+  - The old single-date sheet changed only QA sign-off; a row with Dev complete after QA automation returned 400
+    with the row named; an unedited round trip changed nothing; a cross-site POST returned 403.
+  - `import-target-dates -` with only a QA automation column saved it and left the other dates alone;
+    `export-target-dates` showed it; both uploads are in `/api/sync/runs` with the columns read. The digest has
+    the *Stage drift* line. The logs show no errors.
+- [x] In Chromium (Playwright), light and dark, and at 420px wide, on a sample board covering every stage and
+  status: the Stage drift table, the KPI, the stage and milestone columns and the `#items?stage=…&drift=…` links
+  work; no page overflow and no console errors.
+- [ ] With the team's real ADO states (manual): set `ado.milestone_states` to the team's workflow and check the
+  stages on the Work items tab.
 
 ---
 

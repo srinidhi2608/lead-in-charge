@@ -202,6 +202,12 @@
     .sheet-actions input[type=file] { font: inherit; font-size: 13px; max-width: 100%; color: var(--ink); }
     .sheet-problems { margin: 0; padding-left: 20px; font-size: 13px; }
     .sheet-problems li { margin: 2px 0; }
+    table.stage-table th, table.stage-table td { padding: 6px 8px; }
+    table.stage-table tbody th { font-weight: 600; font-size: 13px; color: var(--ink); }
+    table.stage-table thead .sev { font-size: 12px; }
+    table.stage-table td a { font-weight: 600; }
+    table.stage-table tbody tr:last-child th { border-bottom: 0; }
+    td.ms, td.stage { white-space: nowrap; }
 
     #tip { position: absolute; z-index: 50; max-width: 340px; background: var(--ink); color: var(--surface);
            padding: 6px 9px; border-radius: 6px; font-size: 12.5px; line-height: 1.4; pointer-events: none;
@@ -351,8 +357,29 @@
 
       <div>
         <div class="card">
+          <h2>Stage drift</h2>
+          <p class="subtitle">Active items by delivery stage (from the ADO state) and how the planned dates still ahead stand
+            on {{ snapshot_date }}. Late: a date has passed; at risk: due within {{ view.thresholds.deadline_warning_days }}
+            working days. Click a number to see the items.</p>
+          <div class="table-wrap">
+            <table class="data stage-table">
+              <thead><tr><th>Stage</th><th class="num">Items</th>
+                {% for c in view.stages[0].cells %}<th class="num">{% if c.role %}<span class="sev st-{{ c.role }}">{{ icon(c.role) }}{{ c.label }}</span>{% else %}{{ c.label }}{% endif %}</th>{% endfor %}</tr></thead>
+              <tbody>
+              {% for row in view.stages %}
+                <tr><th scope="row"><a href="#items?stage={{ row.stage }}">{{ row.label }}</a></th>
+                  <td class="num">{{ row['items'] }}</td>
+                  {% for c in row.cells %}<td class="num">{% if c.count %}<a href="#items?stage={{ row.stage }}&amp;drift={{ c.status }}" aria-label="{{ row.label }}: {{ c.count }} {{ c.label|lower }}">{{ c.count }}</a>{% else %}<span class="muted">0</span>{% endif %}</td>{% endfor %}
+                </tr>
+              {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
           <h2>Delivery horizon</h2>
-          <p class="subtitle">Active items by target date, in working days from {{ snapshot_date }}.</p>
+          <p class="subtitle">Active items by QA sign-off date (the sheet's, else ADO's target date), in working days from {{ snapshot_date }}.</p>
           <ul class="bars">
             {% for h in view.horizon %}
             <li class="bar-row"{% if h.status %} data-status="{{ h.status }}"{% endif %}>
@@ -384,14 +411,17 @@
   <section id="panel-items" role="tabpanel" aria-labelledby="tab-items">
     <div class="card sheet-card">
       <div>
-        <h2>Target dates sheet</h2>
-        <p class="subtitle">Download the active work items, type the dates into the <b>Target date</b> column in Excel,
-          save the file as CSV and upload it here. Dates from the sheet are used instead of ADO's target date on this
-          dashboard, in the delivery horizon and in deadline alerts; ADO itself is not changed. Clearing a cell removes
-          that sheet date. Only the ID and Target date columns are read.</p>
+        <h2>Milestone dates sheet</h2>
+        <p class="subtitle">Download the active work items, type the planned dates into the <b>Dev complete</b>,
+          <b>QA automation</b> and <b>QA sign-off</b> columns in Excel, save the file as CSV and upload it here. Each item's
+          stage comes from its ADO state (<code>ado.milestone_states</code>), and the dates still ahead of it drive the
+          stage drift and deadline alerts. QA sign-off is the delivery date and replaces ADO's target date. ADO itself is
+          not changed. Clearing a cell removes that date; only the ID and the three date columns are read.</p>
       </div>
-      <div class="sheet-stats">{{ sheet.from_sheet }} item{{ '' if sheet.from_sheet == 1 else 's' }} dated from the sheet ·
-        {{ sheet.missing }} still without a target date{% if sheet.last_import %} · last upload
+      {% set dated = sheet.dated or {} %}
+      <div class="sheet-stats">Dated: Dev complete {{ dated.dev_complete or 0 }} · QA automation {{ dated.qa_automation or 0 }} ·
+        QA sign-off {{ dated.qa_signoff or 0 }} ({{ sheet.signoff_from_sheet or 0 }} from the sheet, the rest from ADO) of
+        {{ sheet['items'] or 0 }} items · {{ sheet.undated or 0 }} with no date at all{% if sheet.last_import %} · last upload
         {{ sheet.last_import.finished_at[:16]|replace('T', ' ') }} UTC{% if sheet.last_import.summary %}
         ({{ sheet.last_import.summary.source }}: {{ sheet.last_import.summary.set }} new,
         {{ sheet.last_import.summary.changed }} changed, {{ sheet.last_import.summary.cleared }} removed){% endif %}{% endif %}</div>
@@ -413,7 +443,11 @@
         <select data-filter="assignee" aria-label="Assignee"><option value="">All assignees</option>
           {% if view.filters.has_unassigned %}<option value="unassigned">Unassigned</option>{% endif %}
           {% for key, name in view.filters.assignees %}<option value="{{ key }}">{{ name }}</option>{% endfor %}</select>
-        <select data-filter="horizon" aria-label="Target date"><option value="">Any target date</option>
+        <select data-filter="stage" aria-label="Stage"><option value="">All stages</option>
+          {% for key, label in view.filters.stages %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+        <select data-filter="drift" aria-label="Stage drift"><option value="">Any drift status</option>
+          {% for key, label in view.filters.drift %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+        <select data-filter="horizon" aria-label="QA sign-off date"><option value="">Any sign-off date</option>
           {% for key, label in view.filters.horizons %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
         <select data-filter="alerts" data-match="tokens" aria-label="Alerts"><option value="">Any alert state</option>
           {% for key, label in view.filters.alerts %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
@@ -425,25 +459,31 @@
         <table class="data sortable" id="items-table">
           <thead><tr>
             {{ sort_th('ID', 'num', True) }}{{ sort_th('Title') }}{{ sort_th('Type') }}{{ sort_th('State') }}{{ sort_th('Assignee') }}
-            {{ sort_th('Remaining (h)', 'num', True) }}{{ sort_th('Target date') }}{{ sort_th('Idle (wd)', 'num', True) }}{{ sort_th('Alerts', 'num') }}
+            {{ sort_th('Stage', 'num') }}{% for key, label in view.milestone_labels %}{{ sort_th(label) }}{% endfor %}
+            {{ sort_th('Remaining (h)', 'num', True) }}{{ sort_th('Idle (wd)', 'num', True) }}{{ sort_th('Alerts', 'num') }}
           </tr></thead>
           <tbody>
           {% for i in view['items'] %}
             {% set ins = i.insight %}
             <tr{% if not i.target_date %} class="missing"{% endif %} data-q="{{ i.search }}" data-state="{{ i.state|lower }}"
                 data-type="{{ i.work_item_type|lower }}" data-assignee="{{ i.assignee_key }}" data-horizon="{{ ins.horizon }}"
-                data-alerts="{{ ins.alerts|join('|') }}">
+                data-stage="{{ ins.stage }}" data-drift="{{ ins.stage_status }}" data-alerts="{{ ins.alerts|join('|') }}">
               <td class="num" data-sort="{{ i.work_item_id }}"><a href="{{ workitem_url }}{{ i.work_item_id }}" target="_blank" rel="noopener">{{ i.work_item_id }}</a></td>
               <td>{{ i.title }}</td>
               <td>{{ i.work_item_type }}</td>
               <td data-sort="{{ i.state }}"><span class="dot c-{{ ins.state_category }}" aria-hidden="true"></span>{{ i.state }}</td>
               <td data-sort="{{ i.assigned_to_name or '' }}">{% if i.assigned_to_email %}{{ i.assigned_to_name }}{% else %}<span class="muted">Unassigned</span>{% endif %}</td>
-              <td class="num" data-sort="{{ i.remaining_work if i.remaining_work is not none else '' }}">{{ '%g'|format(i.remaining_work) if i.remaining_work is not none else '–' }}</td>
-              <td data-sort="{{ i.target_date or '' }}">
-                {% if i.target_date %}{{ i.target_date }}{% if i.target_date_field == 'Manual' %} <span class="field" title="Set in the target dates sheet">from sheet</span>{% elif i.target_date_field %} <span class="field" title="{{ i.target_date_field }}">{{ i.target_date_field.rsplit('.', 1)[-1] }}</span>{% endif %}
-                  {% if ins.target_note %}<div class="note">{% if ins.horizon in ('overdue', 'due_soon') %}{{ icon('critical' if ins.horizon == 'overdue' else 'warning') }}{% endif %}{{ ins.target_note }}</div>{% endif %}
-                {% else %}<span class="tag st-serious">{{ icon('serious') }}MISSING</span>{% endif %}
+              <td class="stage" data-sort="{{ ins.stage_sort }}">{{ ins.stage_label }}
+                {% if ins.stage_status != 'done' %}<div class="note">{% if ins.stage_status_role %}<span class="sev st-{{ ins.stage_status_role }}">{{ icon(ins.stage_status_role) }}{{ ins.stage_status_label }}</span>{% else %}{{ ins.stage_status_label }}{% endif %}</div>{% endif %}</td>
+              {% for m in ins.milestones %}
+              <td class="ms" data-sort="{{ m.date or '' }}">
+                {% if m.date %}{{ m.date }}{% if m.key == 'qa_signoff' and m.source and m.source != 'Manual' %} <span class="field" title="From ADO: {{ m.source }}">{{ m.source.rsplit('.', 1)[-1] }}</span>{% endif %}
+                {% elif m.key == 'qa_signoff' and not m.reached %}<span class="tag st-serious">{{ icon('serious') }}MISSING</span>
+                {% else %}<span class="muted">–</span>{% endif %}
+                {% if m.note %}<div class="note">{% if m.role %}{{ icon(m.role) }}{% endif %}{{ m.note }}</div>{% endif %}
               </td>
+              {% endfor %}
+              <td class="num" data-sort="{{ i.remaining_work if i.remaining_work is not none else '' }}">{{ '%g'|format(i.remaining_work) if i.remaining_work is not none else '–' }}</td>
               <td class="num" data-sort="{{ ins.idle_working_days }}" title="Working days since the last ADO change ({{ ins.last_activity }})">{{ ins.idle_working_days }}</td>
               <td data-sort="{{ ins.alert_rank }}">{% for a in i.alerts %}<span class="badge st-{{ a.status }}" tabindex="0" data-tip="{{ a.severity_label }}: {{ a.summary }}">{{ icon(a.status) }}{{ a.type_label }}</span>{% endfor %}</td>
             </tr>
@@ -454,7 +494,9 @@
       <div class="no-rows" id="items-table-empty" hidden>No work items match these filters.</div>
       {% else %}<div class="no-rows">No active work items under this Area Path.</div>{% endif %}
     </div>
-    <p class="muted" style="font-size:12px">Idle (wd) counts working days (Mon–Fri minus configured holidays) since the item's last ADO change. Stage colours: {% for key, label in view.categories %}<span class="dot c-{{ key }}" aria-hidden="true"></span>{{ label }}{% if not loop.last %} · {% endif %}{% endfor %}.</p>
+    <p class="muted" style="font-size:12px">Stage comes from the ADO state through <code>ado.milestone_states</code>: Dev until
+      Dev complete is reached, then QA automation, then QA sign-off. The dates are the lead's plan from the sheet; QA sign-off
+      falls back to ADO's own target date (shown with its field name). Idle (wd) counts working days (Mon–Fri minus configured holidays) since the item's last ADO change. Stage colours: {% for key, label in view.categories %}<span class="dot c-{{ key }}" aria-hidden="true"></span>{{ label }}{% if not loop.last %} · {% endif %}{% endfor %}.</p>
   </section>
 
   {# ============================================================== Team #}
@@ -514,7 +556,7 @@
       <div class="head"><h2>Drift alerts</h2>
         <p class="subtitle">
           {% if drift.evaluated %}Evaluated {{ drift.evaluated_at }} for snapshot {{ snapshot_date }}{% if drift.previous_snapshot_date %} (previous {{ drift.previous_snapshot_date }}{% if drift.wip_baseline_date %}, WIP baseline {{ drift.wip_baseline_date }}{% endif %}){% endif %}.{% else %}Not evaluated for snapshot {{ snapshot_date }} yet.{% endif %}
-          Rules: stall ≥ {{ view.thresholds.stall_days_limit }} working days without ADO activity on a committed item; WIP +{{ view.thresholds.max_new_unplanned_items }} active items over {{ view.thresholds.wip_lookback_working_days }} working days while existing work is stuck; deadline within {{ view.thresholds.deadline_warning_days }} working days (overdue is high).{% if standups.enabled %}
+          Rules: stall ≥ {{ view.thresholds.stall_days_limit }} working days without ADO activity on a committed item; WIP +{{ view.thresholds.max_new_unplanned_items }} active items over {{ view.thresholds.wip_lookback_working_days }} working days while existing work is stuck; deadline risk when a planned milestone the item has not reached (Dev complete, QA automation, QA sign-off) is due within {{ view.thresholds.deadline_warning_days }} working days (medium) or has passed (high); the alert names the stage the item is drifting in.{% if standups.enabled %}
           Standups: focus deviation when at least {{ standups.focus_pct }}% of reported effort is off the board and no committed item moved since the previous working day; silent slippage when progress is reported in {{ view.thresholds.silent_slippage_standups }}+ consecutive standups while the item's state and effort stay unchanged in ADO.{% endif %}
         </p></div>
       {% if view.alerts %}

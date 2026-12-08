@@ -211,6 +211,23 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
+    # 7: the sheet now plans three milestones per work item (Dev complete, QA automation, QA sign-off). The single
+    #    target date from migration 6 was the delivery date, so it becomes the QA sign-off date.
+    (
+        """
+        CREATE TABLE manual_milestone_dates (
+            work_item_id INTEGER NOT NULL,
+            milestone    TEXT NOT NULL CHECK (milestone IN ('dev_complete', 'qa_automation', 'qa_signoff')),
+            target_date  TEXT NOT NULL,
+            source       TEXT NOT NULL,
+            updated_at   TEXT NOT NULL,
+            PRIMARY KEY (work_item_id, milestone)
+        )
+        """,
+        "INSERT INTO manual_milestone_dates (work_item_id, milestone, target_date, source, updated_at) "
+        "SELECT work_item_id, 'qa_signoff', target_date, source, updated_at FROM manual_target_dates",
+        "DROP TABLE manual_target_dates",
+    ),
 )
 
 LATEST_SCHEMA_VERSION = len(MIGRATIONS)
@@ -489,29 +506,41 @@ def list_roster(conn: sqlite3.Connection, snapshot_date: str) -> list[dict[str, 
 
 # What ``target_date_field`` says when the date came from the lead's sheet instead of an ADO field.
 MANUAL_TARGET_FIELD = "Manual"
-_EFFECTIVE_TARGET = "COALESCE(m.target_date, w.target_date)"
+MILESTONE_KEYS: tuple[str, ...] = ("dev_complete", "qa_automation", "qa_signoff")
+# One row per work item with the lead's sheet dates side by side.
+_SHEET_DATES = (
+    "(SELECT work_item_id, "
+    + ", ".join(f"MAX(CASE WHEN milestone = '{m}' THEN target_date END) AS {m}" for m in MILESTONE_KEYS)
+    + " FROM manual_milestone_dates GROUP BY work_item_id)"
+)
+_EFFECTIVE_TARGET = "COALESCE(m.qa_signoff, w.target_date)"
 
 
 def _effective_column(column: str) -> str:
     if column == "target_date":
         return f"{_EFFECTIVE_TARGET} AS target_date"
     if column == "target_date_field":
-        return (f"CASE WHEN m.target_date IS NOT NULL THEN '{MANUAL_TARGET_FIELD}' "
+        return (f"CASE WHEN m.qa_signoff IS NOT NULL THEN '{MANUAL_TARGET_FIELD}' "
                 "ELSE w.target_date_field END AS target_date_field")
     return f"w.{column}"
 
 
 def list_work_items(conn: sqlite3.Connection, snapshot_date: str) -> list[dict[str, Any]]:
-    """A snapshot's work items, with the lead's sheet dates applied (``target_date_field`` = ``"Manual"``)."""
+    """A snapshot's work items, with the lead's sheet dates applied.
+
+    ``target_date`` is the QA sign-off (delivery) date: the sheet's, else ADO's own target date
+    (``target_date_field`` is ``"Manual"`` when it came from the sheet). ``dev_complete_date`` and
+    ``qa_automation_date`` come only from the sheet.
+    """
     rows = conn.execute(
-        f"SELECT {', '.join(_effective_column(c) for c in WORK_ITEM_COLUMNS)} "  # noqa: S608
-        "FROM work_item_snapshots w LEFT JOIN manual_target_dates m USING (work_item_id) "
+        f"SELECT {', '.join(_effective_column(c) for c in WORK_ITEM_COLUMNS)}, "  # noqa: S608
+        "m.dev_complete AS dev_complete_date, m.qa_automation AS qa_automation_date "
+        f"FROM work_item_snapshots w LEFT JOIN {_SHEET_DATES} m USING (work_item_id) "
         f"WHERE w.snapshot_date = ? ORDER BY ({_EFFECTIVE_TARGET} IS NULL) DESC, {_EFFECTIVE_TARGET}, "
         "w.assigned_to_name COLLATE NOCASE, w.work_item_id",
         (snapshot_date,),
     )
     return [dict(r) for r in rows]
-
 
 
 def work_item_rows(conn: sqlite3.Connection, snapshot_dates: Sequence[str]) -> dict[int, list[dict[str, Any]]]:
@@ -543,10 +572,15 @@ def latest_item_titles(conn: sqlite3.Connection, work_item_ids: Sequence[int]) -
     return {r["work_item_id"]: dict(r) for r in rows}
 
 
-def manual_target_dates(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
-    """Every target date set from the lead's sheet: ``work_item_id → {target_date, source, updated_at}``."""
-    rows = conn.execute("SELECT work_item_id, target_date, source, updated_at FROM manual_target_dates")
-    return {r["work_item_id"]: dict(r) for r in rows}
+def manual_milestone_dates(conn: sqlite3.Connection) -> dict[int, dict[str, dict[str, Any]]]:
+    """Every date set from the lead's sheet: ``work_item_id → milestone → {target_date, source, updated_at}``."""
+    result: dict[int, dict[str, dict[str, Any]]] = {}
+    rows = conn.execute("SELECT work_item_id, milestone, target_date, source, updated_at FROM manual_milestone_dates "
+                        "ORDER BY work_item_id, milestone")
+    for r in rows:
+        result.setdefault(r["work_item_id"], {})[r["milestone"]] = {
+            "target_date": r["target_date"], "source": r["source"], "updated_at": r["updated_at"]}
+    return result
 
 
 def latest_ado_target_dates(conn: sqlite3.Connection, work_item_ids: Iterable[int]) -> dict[int, str | None]:
@@ -566,19 +600,20 @@ def latest_ado_target_dates(conn: sqlite3.Connection, work_item_ids: Iterable[in
     return result
 
 
-def save_manual_target_dates(
-    conn: sqlite3.Connection, *, set_dates: Mapping[int, str], clear_ids: Iterable[int], source: str, now: str
+def save_milestone_dates(
+    conn: sqlite3.Connection, *, set_dates: Mapping[tuple[int, str], str], clear: Iterable[tuple[int, str]],
+    source: str, now: str,
 ) -> None:
-    """Set or replace sheet dates and remove others. Must run inside :func:`transaction`."""
+    """Set or replace sheet dates (``(work item, milestone) → date``) and remove others. Run inside a transaction."""
     if not conn.in_transaction:
-        raise RuntimeError("save_manual_target_dates() must run inside db.transaction()")
+        raise RuntimeError("save_milestone_dates() must run inside db.transaction()")
     conn.executemany(
-        "INSERT INTO manual_target_dates (work_item_id, target_date, source, updated_at) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT (work_item_id) DO UPDATE SET target_date = excluded.target_date, source = excluded.source, "
-        "updated_at = excluded.updated_at",
-        [(wid, day, source, now) for wid, day in sorted(set_dates.items())],
+        "INSERT INTO manual_milestone_dates (work_item_id, milestone, target_date, source, updated_at) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT (work_item_id, milestone) DO UPDATE SET "
+        "target_date = excluded.target_date, source = excluded.source, updated_at = excluded.updated_at",
+        [(wid, milestone, day, source, now) for (wid, milestone), day in sorted(set_dates.items())],
     )
-    conn.executemany("DELETE FROM manual_target_dates WHERE work_item_id = ?", [(wid,) for wid in sorted(clear_ids)])
+    conn.executemany("DELETE FROM manual_milestone_dates WHERE work_item_id = ? AND milestone = ?", sorted(clear))
 
 
 def member_directory(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:

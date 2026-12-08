@@ -128,6 +128,33 @@ class RoleInferenceConfig(_StrictModel):
     )
 
 
+class MilestoneStatesConfig(_StrictModel):
+    """The ADO states that show each delivery milestone is reached (case-insensitive).
+
+    The milestones run in order (Dev complete, QA automation, QA sign-off), so a state listed for a later milestone
+    also counts for the earlier ones. An item whose state is in none of the lists is still in Dev. Closed states
+    never reach the engine (the sync skips ``closed_states``), so only list states an active item can be in.
+    """
+
+    dev_complete: list[str] = Field(default_factory=lambda: ["Resolved"])
+    qa_automation: list[str] = Field(default_factory=list)
+    qa_signoff: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _one_milestone_per_state(self) -> MilestoneStatesConfig:
+        seen: dict[str, str] = {}
+        for name in ("dev_complete", "qa_automation", "qa_signoff"):
+            for state in getattr(self, name):
+                folded = state.strip().casefold()
+                if not folded:
+                    raise ValueError(f"ado.milestone_states.{name} has an empty state name")
+                if folded in seen and seen[folded] != name:
+                    raise ValueError(f"ado.milestone_states: state {state!r} is listed for both {seen[folded]} "
+                                     f"and {name}; list each state once, under the last milestone it shows")
+                seen[folded] = name
+        return self
+
+
 class AdoConfig(_StrictModel):
     organization: str = Field(min_length=1)
     project: str = Field(min_length=1)
@@ -147,6 +174,7 @@ class AdoConfig(_StrictModel):
     role_inference: RoleInferenceConfig = Field(default_factory=RoleInferenceConfig)
     committed_states: list[str] = Field(default_factory=lambda: ["Active", "Committed", "In Progress", "Doing"])
     closing_states: list[str] = Field(default_factory=lambda: ["Resolved"])
+    milestone_states: MilestoneStatesConfig = Field(default_factory=MilestoneStatesConfig)
     api_version: str = "7.1"
     base_url: str = "https://dev.azure.com"
 

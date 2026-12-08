@@ -287,21 +287,27 @@ def test_wip_baseline_falls_back_to_earliest_snapshot(db_path: Path, cfg: AppCon
 
 
 def test_deadline_risk(db_path: Path, cfg: AppConfig) -> None:
+    """Without sheet dates, ADO's target date is the QA sign-off date; the alert names the item's stage."""
     put_snapshot(db_path, MON, [
         wi(1, target="2026-12-03"),                     # overdue (Fri, Mon) → high
         wi(2, target="2026-12-09"),                     # 2 working days → medium
         wi(3, target=MON),                              # due today → medium
         wi(4, target="2026-12-10"),                     # 3 working days: outside the window
-        wi(5, target="2026-12-03", state="Resolved"),   # closing state: not a risk
+        wi(5, target="2026-12-03", state="Resolved"),   # dev complete, but QA has not signed off in time
         wi(6, target=None),                             # missing target date: reported elsewhere
         wi(7, target="2026-12-03", email=BOT),          # excluded identity
     ])
     risks = alerts_of(analyze(db_path, cfg), ALERT_DEADLINE)
-    assert {k[1]: a.severity for k, a in risks.items()} == {1: "high", 2: "medium", 3: "medium"}
-    assert risks[(ALEX, 1)].summary == "Target date 2026-12-03 passed 2 working days ago; still Active"
-    assert risks[(ALEX, 2)].summary == "Target date 2026-12-09 is 2 working days away; still Active"
-    assert risks[(ALEX, 3)].summary == "Target date 2026-12-07 is due today; still Active"
-    assert risks[(ALEX, 1)].details["overdue"] is True
+    assert {k[1]: a.severity for k, a in risks.items()} == {1: "high", 2: "medium", 3: "medium", 5: "high"}
+    assert risks[(ALEX, 1)].summary == ("Drifting in Dev: QA sign-off was due 2026-12-03, 2 working days ago; "
+                                         "still Active")
+    assert risks[(ALEX, 2)].summary == "At risk in Dev: QA sign-off is due 2026-12-09, in 2 working days; still Active"
+    assert risks[(ALEX, 3)].summary == "At risk in Dev: QA sign-off is due today, 2026-12-07; still Active"
+    assert risks[(ALEX, 5)].summary == ("Drifting in QA automation: QA sign-off was due 2026-12-03, 2 working days "
+                                         "ago; still Resolved")
+    details = risks[(ALEX, 1)].details
+    assert details["overdue"] is True and details["stage"] == "dev" and details["milestone"] == "qa_signoff"
+    assert details["target_date_field"] == "Microsoft.VSTS.Scheduling.TargetDate"
 
 
 def test_deadline_window_spans_weekends(db_path: Path, cfg: AppConfig) -> None:
@@ -559,10 +565,13 @@ def test_two_day_pipeline_from_ado_sync(fake_ado: FakeAdo, app_config: AppConfig
     assert [r["id"] for r in d["removed_items"]] == [107]
     # Fixture items last changed 2026-12-04 (Fri): Mon + Tue idle = 2 < 3, so no stalls yet.
     assert not [a for a in alerts if a["alert_type"] == ALERT_STALL]
-    # 104 is due Wed 12-09 (1 working day): a risk. 101 is now Resolved (closing state), 102 is due Sat 12-12
-    # in IST (Wed, Thu, Fri = 3 working days, outside the 2-day window) and 105 is due 12-18.
+    # 104 is due Wed 12-09 (1 working day): a risk. 101 is now Resolved: Dev complete is reached, but its QA sign-off
+    # (ADO's target date, Thu 12-10) is 2 working days away. 102 is due Sat 12-12 in IST (Wed, Thu, Fri = 3 working
+    # days, outside the 2-day window) and 105 is due 12-18.
     deadline = {a["work_item_id"]: a for a in alerts if a["alert_type"] == ALERT_DEADLINE}
-    assert set(deadline) == {104}
+    assert set(deadline) == {101, 104}
+    assert deadline[101]["summary"] == ("At risk in QA automation: QA sign-off is due 2026-12-10, in 2 working days; "
+                                        "still Resolved")
     assert deadline[104]["member_email"] == "mobile.charlie@example.com" and deadline[104]["severity"] == "medium"
     # The excluded bot's item is never alerted or listed as a missing target date.
     assert all(a["member_email"] != "build.bot@example.com" for a in alerts)

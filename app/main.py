@@ -250,6 +250,8 @@ def create_app(
         assignee: str | None = Query(None, description="Email, or 'unassigned'"),
         horizon: str | None = Query(None, description="overdue|due_soon|next_2_weeks|later|missing"),
         alert: str | None = Query(None, description="any|none|stall|deadline_risk"),
+        stage: str | None = Query(None, description="dev|qa_automation|qa_signoff|signed_off"),
+        drift: str | None = Query(None, description="late|at_risk|on_track|no_date|done"),
         q: str | None = Query(None, description="Text search over id, title and assignee"),
         sort: dashboard.SortKey | None = None,
         order: Literal["asc", "desc"] = "asc",
@@ -260,7 +262,8 @@ def create_app(
             view = dashboard.build_view(conn, ctx.config, snapshot_date) if snapshot_date else None
         rows = view["items"] if view else []
         selected = dashboard.filter_items(
-            rows, state=state, work_item_type=type, assignee=assignee, horizon=horizon, alert=alert, q=q
+            rows, state=state, work_item_type=type, assignee=assignee, horizon=horizon, alert=alert, q=q,
+            stage=stage, drift=drift,
         )
         if sort:
             selected = dashboard.sort_items(selected, sort, descending=order == "desc")
@@ -277,13 +280,13 @@ def create_app(
     def target_dates_export(
         request: Request, format: Literal["csv", "json"] = "csv"  # noqa: A002 (public query parameter name)
     ) -> Response | dict[str, Any]:
-        """The latest snapshot's work items with the target date in effect: the sheet to fill in Excel."""
+        """The latest snapshot's work items with the milestone dates in effect: the sheet to fill in Excel."""
         ctx = _ctx(request)
         with db.session(ctx.db_path) as conn:
             snapshot_date = db.latest_snapshot_date(conn)
             if snapshot_date is None:
                 raise HTTPException(status_code=409, detail="No ADO snapshot yet: run Sync ADO first.")
-            rows = td.export_rows(conn, snapshot_date)
+            rows = td.export_rows(conn, ctx.config, snapshot_date)
         if format == "json":
             return {"snapshot_date": snapshot_date, "columns": list(td.EXPORT_COLUMNS), "items": rows}
         return Response(td.render_export_csv(rows), media_type="text/csv; charset=utf-8", headers={
@@ -307,7 +310,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=exc.to_dict()) from exc
         result["summary"] = td.describe(result)
         changed = not dry_run and (result["set"] or result["changed"] or result["cleared"])
-        if changed:  # deadline-risk alerts and the digest use target dates: evaluate the latest snapshot again
+        if changed:  # deadline-risk alerts and the digest use these dates: evaluate the latest snapshot again
             try:
                 drift = await run_in_threadpool(evaluate_drift, ctx.config, ctx.db_path)
                 result["drift"] = {"snapshot_date": drift.snapshot_date, "alerts": drift.alert_count}
@@ -527,12 +530,7 @@ def create_app(
             notices = dashboard.notifications_view(conn, cfg, governance_status(ctx))
             reports = dashboard.weekly_reports_view(conn, cfg, today=today)
             sheet_runs = db.recent_runs(conn, run_type=td.RUN_TYPE, limit=1)
-        items = view["items"] if view else []
-        sheet = {
-            "from_sheet": sum(1 for i in items if i["target_date_field"] == db.MANUAL_TARGET_FIELD),
-            "missing": sum(1 for i in items if not i["target_date"]),
-            "last_import": sheet_runs[0] if sheet_runs else None,
-        }
+        sheet = {**(view["sheet"] if view else {}), "last_import": sheet_runs[0] if sheet_runs else None}
         context = {
             "version": __version__,
             "cfg": cfg,

@@ -77,10 +77,13 @@
     <div class="tile"><div class="label">Drift alerts</div><div class="value">{{ d.counts.alerts }}</div></div>
     <div class="tile"><div class="label">Active work items</div><div class="value">{{ d.counts.work_items }}</div></div>
     <div class="tile"><div class="label">Members</div><div class="value">{{ d.counts.members }}</div></div>
-    <div class="tile"><div class="label">Overdue</div><div class="value">{{ d.counts.overdue }}</div></div>
+    <div class="tile"><div class="label">Late in a stage</div><div class="value">{{ d.counts.late or 0 }}</div></div>
+    <div class="tile"><div class="label">Overdue (QA sign-off)</div><div class="value">{{ d.counts.overdue }}</div></div>
     <div class="tile"><div class="label">Missing target dates</div><div class="value">{{ d.counts.missing_target_dates }}</div></div>
     <div class="tile"><div class="label">Unassigned</div><div class="value">{{ d.counts.unassigned_items }}</div></div>
   </div>
+
+  {% if stage_drift %}<p class="meta"><b>Stage drift:</b> {{ stage_drift }}</p>{% endif %}
 
   <h2>Needs attention</h2>
   {% set flagged = d.members | selectattr('alerts') | list %}

@@ -4,7 +4,8 @@ A self-hosted, config-driven tool for an engineering lead. It does four things:
 
 - tracks a team's Azure DevOps (ADO) work every day;
 - reconciles Circleback standup notes with the board through an LLM you choose;
-- flags stalls, deadline risk, scope creep and focus drift with plain, deterministic rules;
+- flags stalls, deadline risk per delivery stage (Dev, QA automation, QA sign-off), scope creep and focus drift
+  with plain, deterministic rules;
 - while the lead is out of office, and only then, sends transparent, clearly automated Outlook check-ins to the
   people concerned, with the acting backup in CC.
 
@@ -33,7 +34,7 @@ It runs as one Docker container (FastAPI, SQLite and an in-process scheduler) an
 - [Connecting the services](#connecting-the-services): ADO, Circleback, LLM, Outlook
 - [The notifier: modes, locks and check-ins](#the-notifier-modes-locks-and-check-ins)
 - [Scheduler](#scheduler)
-- [Target dates from a sheet](#target-dates-from-a-sheet)
+- [Milestone dates from a sheet](#milestone-dates-from-a-sheet)
 - [Weekly summaries for the activity tracker](#weekly-summaries-for-the-activity-tracker)
 - [Dashboard](#dashboard)
 - [CLI reference](#cli-reference)
@@ -149,7 +150,7 @@ fails at startup instead of being ignored. The shipped file is commented and wor
 | `display_name` | `Delivery Lead` | Shown on the dashboard and in check-ins ("{name} is out of office…"). |
 | `email` | required | The lead's address. The default Outlook sender mailbox; the lead never receives member check-ins. |
 | `timezone` | `UTC` | IANA zone. Decides the snapshot date, working days, the leave window and the scheduler. |
-| `date_order` | `DMY` | How to read a date like `03/04/2026` in an uploaded [target dates sheet](#target-dates-from-a-sheet) when nothing in the file settles it: `DMY` (3 April) or `MDY` (4 March). |
+| `date_order` | `DMY` | How to read a date like `03/04/2026` in an uploaded [milestone dates sheet](#milestone-dates-from-a-sheet) when nothing in the file settles it: `DMY` (3 April) or `MDY` (4 March). |
 
 ### `ado`
 
@@ -161,10 +162,11 @@ fails at startup instead of being ignored. The shipped file is commented and wor
 | `exclude_emails` | `[]` | Exact or glob, case-insensitive (`*-bot@example.com`). Never in the roster, never alerted, never emailed. |
 | `closed_states` | `Closed, Done, Removed` | Items in these states are not "active". |
 | `work_item_types` | `[]` (all) | e.g. `["User Story", "Task", "Bug"]`. |
-| `target_date_fields` | `TargetDate, DueDate, FinishDate` (`Microsoft.VSTS.Scheduling.*`) | Ordered fallback; the first non-empty field is the item's target date, otherwise it shows as MISSING. Custom fields work too. A date from the [target dates sheet](#target-dates-from-a-sheet) takes precedence. |
+| `target_date_fields` | `TargetDate, DueDate, FinishDate` (`Microsoft.VSTS.Scheduling.*`) | Ordered fallback; the first non-empty field is the item's target date, used as its **QA sign-off** date; otherwise it shows as MISSING. Custom fields work too. A QA sign-off date from the [milestone dates sheet](#milestone-dates-from-a-sheet) takes precedence. |
 | `role_inference` | see YAML | Activity and work-item-type lists used to label each member Dev, QA or Member (majority vote over their active items). |
 | `committed_states` | `Active, Committed, In Progress, Doing` | States in which an idle item counts as stalled. |
-| `closing_states` | `Resolved` | Items in these states never raise deadline risk. |
+| `closing_states` | `Resolved` | Shown as *Closing* in the team workload chart. |
+| `milestone_states` | `dev_complete: [Resolved]`, the others empty | Which ADO states show that a milestone is reached, per milestone (`dev_complete`, `qa_automation`, `qa_signoff`), case-insensitive. A state listed for a later milestone counts for the earlier ones; any other state is still in Dev. A state may be listed under one milestone only. See [stages](#stages-come-from-the-ado-state). |
 | `api_version` | `7.1` | ADO REST API version. |
 | `base_url` | `https://dev.azure.com` | Change only for a different ADO host. |
 
@@ -205,7 +207,7 @@ Working days are Monday to Friday minus `holidays`.
 | `stall_days_limit` | `3` | **Stall**: an item in a committed state with no ADO change for this many working days. High severity at twice the limit. |
 | `max_new_unplanned_items` | `2` | **WIP inflation**: a member's active count grew by at least this much since the baseline, while an item they already held is stalled or unchanged. |
 | `wip_lookback_working_days` | `5` | The WIP baseline is the snapshot this many working days back. |
-| `deadline_warning_days` | `2` | **Deadline risk**: target date within this many working days and not in a closing or closed state. Overdue is high. |
+| `deadline_warning_days` | `2` | **Deadline risk**: a milestone the item has not reached (Dev complete, QA automation or QA sign-off) is due within this many working days (medium) or has passed (high). The alert names the stage the item is drifting in. |
 | `focus_drift_ratio` | `0.5` | **Focus deviation** (standups): the share of standup talk that is off the board, while the board shows no movement. |
 | `silent_slippage_standups` | `2` | **Silent slippage** (standups): progress reported on an item in this many consecutive standups while ADO shows no change. |
 | `cooldown_hours_per_member` | `48` | Minimum time between two **sent** check-ins to the same member. |
@@ -402,7 +404,7 @@ assessment of anyone's work.
 What the board shows as of 2026-12-07:
 
 1. #102 Payment retry
-   Deadline risk (Medium): Target date 2026-12-08 is 1 working day away; still Active
+   Deadline risk (Medium): At risk in Dev: QA sign-off is due 2026-12-08, in 1 working day; still Active
    https://dev.azure.com/your-ado-org/YourProject/_workitems/edit/102
 2. #101 Checkout flow
    Stall (Medium): No ADO activity for 4 working days (last change 2026-12-01); still Active, 4h remaining
@@ -436,38 +438,72 @@ Leave it off to drive the pipeline from the dashboard, or from an external sched
 docker compose exec -T governance-agent python -m app.cli run-daily
 ```
 
-## Target dates from a sheet
+## Milestone dates from a sheet
 
-When ADO has no target date on most items, set them in Excel instead of in ADO. The engine never writes to ADO
-(the PAT is read-only); the dates are stored in the local database.
+Each work item has three planned dates, one per delivery stage: **Dev complete**, **QA automation** and **QA
+sign-off**. ADO has no fields for them, so you keep them in Excel. The engine never writes to ADO (the PAT is
+read-only); the dates are stored in the local database.
 
 1. On the **Work items** tab, click **Download sheet (CSV)**. You get `target-dates-<snapshot date>.csv` with one
-   row per active work item: **ID, Title, Type, State, Assigned to, Target date**. Target date is filled in where
-   the item already has one (from ADO or an earlier sheet), and empty otherwise.
-2. Open it in Excel and type the dates into **Target date**. Any usual format works: `2026-12-18`, `18-12-2026`,
-   `12/18/2026`, `18-Dec-26`. Do not change the **ID** column; the other columns are only there to help you and
-   are ignored.
+   row per active work item: **ID, Title, Type, State, Assigned to, Dev complete, QA automation, QA sign-off**.
+   Dates already set are filled in; QA sign-off shows ADO's own target date when the sheet has none.
+2. Open it in Excel and type the dates. Any usual format works: `2026-12-18`, `18-12-2026`, `12/18/2026`,
+   `18-Dec-26`. Do not change the **ID** column; the other columns are only there to help you and are ignored.
 3. Save it as CSV (*File > Save As > CSV UTF-8*; plain *CSV* and *Unicode Text* also work, but `.xlsx` does not),
    then choose the file next to **Upload and apply** and click it.
 
 What an upload does:
 
 - It is **all or nothing**. If any row has a problem (an unreadable date, a February 31st, an ID twice with
-  different dates), nothing is saved and every problem is listed with its row number.
-- A date that differs from ADO's is saved as the sheet date and takes precedence over ADO's target date
-  everywhere: the Work items table (marked *from sheet*), the delivery horizon, the *Missing target date* count,
-  deadline-risk alerts, the digest and check-ins.
-- A date equal to ADO's, or an **empty cell**, removes the sheet date, so ADO's own date (if any) applies again.
-  An empty cell cannot remove a date that is set in ADO itself.
+  different dates, or dates out of order, such as QA sign-off before Dev complete), nothing is saved and every
+  problem is listed with its row and column.
+- A date is saved for that milestone. An **empty cell** removes it. For QA sign-off, a date equal to ADO's own
+  target date is not stored either, so ADO's date applies again; an empty cell cannot remove a date set in ADO.
+- Only the date columns present in the file are read. A file with only a QA sign-off column, or a sheet from the
+  earlier single-date version (its **Target date** column is read as QA sign-off), leaves the Dev complete and QA
+  automation dates as they were. The column names are flexible: `QA Signoff`, `Date of Dev complete` and
+  `QA automation date` all work.
 - IDs that were never synced are skipped and reported. Items not in the file keep whatever they had.
-- After a change, drift is evaluated again for the latest snapshot, so deadline alerts use the new dates
-  straight away.
+- After a change, drift is evaluated again for the latest snapshot, so the alerts use the new dates straight away.
 - Downloading and uploading a file without edits changes nothing, even after Excel has rewritten the dates in its
   own format.
 
 Day-first or month-first: Excel saves dates in the computer's format. One date in the file with a day above 12
 (`18-12-2026` or `12/18/2026`) decides the order for the whole file; a file that mixes both is refused. If no date
 settles it (every date is like `03/04/2026`), `lead.date_order` decides.
+
+### Stages come from the ADO state
+
+An item is in **Dev** until it reaches Dev complete, then in **QA automation**, then in **QA sign-off**. Which
+milestones an item has reached comes only from its ADO state, set in `ado.milestone_states`:
+
+```yaml
+ado:
+  milestone_states:
+    dev_complete: ["Resolved", "Ready for QA", "In QA"]
+    qa_automation: ["Automation Done", "Ready for Sign-off"]
+    qa_signoff: ["Signed Off"]
+```
+
+A state listed for a later milestone counts for the earlier ones, so an item in *Ready for Sign-off* has reached
+Dev complete and QA automation. The default lists only `Resolved` (Dev complete). If your process has no state for
+"automation done", an item stays in QA automation until it reaches a QA sign-off state or closes, so add your own
+states. Restart the container after editing the YAML.
+
+For each item, the dates of the milestones it has not reached are checked against the snapshot date:
+
+| Drift status | Meaning |
+|---|---|
+| Late | A milestone ahead of the item has passed its date (high deadline-risk alert). |
+| At risk | One is due within `thresholds.deadline_warning_days` working days (medium alert). |
+| On track | The dates ahead are further away. |
+| No date | None of the milestones ahead has a date. |
+
+The alert names the stage the item is in and the milestone that slipped, for example *Drifting in QA automation:
+QA automation was due 2026-12-03, 2 working days ago; QA sign-off (2026-12-04) has passed too; still Ready for QA*.
+The same wording goes into the digest and the check-ins. Reached milestones are never flagged, whatever their date.
+Items in `closing_states` (such as Resolved) are no longer exempt: with the default states, a Resolved item is in
+QA automation and its QA dates are checked.
 
 The same is available from the CLI (`export-target-dates`, `import-target-dates`) and the API
 (`/api/work-items/target-dates`).
@@ -524,8 +560,8 @@ dark mode. Untrusted ADO and meeting text is always escaped.
 
 | Tab | Shows |
 |---|---|
-| Overview | KPI tiles; team workload by stage; the target-date horizon (overdue, due soon, next two weeks, later, missing); top alerts; changes since the previous snapshot. |
-| Work items | The [target dates sheet](#target-dates-from-a-sheet) (download, upload); every active item, with search, filters (state, type, assignee, horizon, alerts) and sortable columns. Filters are kept in the URL. |
+| Overview | KPI tiles (including items late in a stage); team workload by state category; **stage drift**: items per delivery stage (Dev, QA automation, QA sign-off) that are late, at risk, on track or undated, each count linking to the items; the delivery horizon by QA sign-off date (overdue, due soon, next two weeks, later, missing); top alerts; changes since the previous snapshot. |
+| Work items | The [milestone dates sheet](#milestone-dates-from-a-sheet) (download, upload); every active item with its stage, drift status and a column per milestone date (late, at risk or reached), with search, filters (state, type, assignee, stage, drift status, sign-off horizon, alerts) and sortable columns. Filters are kept in the URL. |
 | Team | The discovered roster: role, source (team or assignee), per-stage counts, idle days, alerts. |
 | Drift & changes | All alerts with filters, the evaluation context and thresholds, and every day-over-day change. |
 | Standups | Per-member reconciliation, unplanned work, blockers and LLM status per meeting (when Circleback is enabled). |
@@ -554,7 +590,7 @@ Run inside the container with `docker compose exec governance-agent python -m ap
 | `notify [--dry-run]` | Run the notifier in the current mode. `--dry-run` never calls Outlook. |
 | `run-daily [--dry-run]` | Sync, ingest, evaluate, notify. `--dry-run` applies to the notifier step. |
 | `weekly-report --member EMAIL [--week YYYY-MM-DD] [--format text\|csv\|json] [--output PATH]` | A member's weekly summary. `--week` is any day of the week (default: this week). |
-| `export-target-dates [--output PATH]` | The target dates sheet (CSV) for the latest snapshot. |
+| `export-target-dates [--output PATH]` | The milestone dates sheet (CSV) for the latest snapshot. |
 | `import-target-dates FILE [--dry-run]` | Read an edited sheet (`-` reads standard input), then evaluate drift again. `--dry-run` shows the changes and saves nothing. Exit 2 with every problem listed if the file is refused. |
 
 ## HTTP API reference
@@ -567,8 +603,8 @@ with 403; `curl` and scripts are unaffected.
 | `GET /health` | Status, DB schema version, LLM mode, notifier mode, scheduler state. |
 | `POST /api/sync/ado` | Run a sync. 409 while one is running, 503 without `ADO_PAT`, 502 on ADO errors. |
 | `GET /api/roster/latest` | Discovered teams and members. |
-| `GET /api/work-items/latest` | Active items. Query: `state`, `type`, `assignee` (email or `unassigned`), `horizon`, `alert`, `q`, `sort`, `order`. |
-| `GET /api/work-items/target-dates?format=csv\|json` | The target dates sheet for the latest snapshot (CSV download by default). 409 before the first sync. |
+| `GET /api/work-items/latest` | Active items, each with its stage, drift status and milestone checks. Query: `state`, `type`, `assignee` (email or `unassigned`), `stage` (`dev`, `qa_automation`, `qa_signoff`, `signed_off`), `drift` (`late`, `at_risk`, `on_track`, `no_date`, `done`), `horizon`, `alert`, `q`, `sort` (also `stage`), `order`. |
+| `GET /api/work-items/target-dates?format=csv\|json` | The milestone dates sheet for the latest snapshot (CSV download by default; JSON adds each item's stage). 409 before the first sync. |
 | `POST /api/work-items/target-dates?dry_run=` | Upload an edited sheet as the request body (CSV, at most 2 MB; `X-File-Name` is recorded). 400 lists every problem and saves nothing; 413 if too large. Returns what changed and the refreshed drift result. |
 | `GET /api/sync/runs?limit=` | Recent runs of every pipeline. |
 | `POST /api/drift/evaluate?snapshot_date=` | Evaluate drift (default: the latest snapshot). |
@@ -615,8 +651,9 @@ store.
   - every Circleback meeting with its notes, action items and transcript;
   - every LLM extraction (one row per meeting and member; a forced re-run replaces that row);
   - alerts, digests and the notification audit;
-  - target dates from the sheet (one row per work item, with the file name and time of the upload; each upload
-    is also listed in `/api/sync/runs`).
+  - milestone dates from the sheet (one row per work item and milestone, with the file name and time of the
+    upload; each upload is also listed in `/api/sync/runs`). Dates from the earlier single-date sheet were moved
+    to QA sign-off when the schema migrated.
 
   The schema migrates itself on startup.
 - **Back up** with `backup-db`. It uses SQLite's online backup, so the copy is consistent even while the app is

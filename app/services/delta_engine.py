@@ -5,7 +5,9 @@ Everything here is plain Python over the daily ADO snapshots stored in SQLite:
 * **Working-day calendar**: Mon–Fri minus ``thresholds.holidays``.
 * **Deltas**: Day N against the previous snapshot (state transitions, remaining-work changes,
   new items, items that closed or left the area, reassignments, per-member newly assigned items).
-* **Alerts**: stall, WIP inflation / scope creep and deadline risk.
+* **Alerts**: stall, WIP inflation / scope creep and deadline risk. Deadline risk is stage-aware: an item's stage
+  comes from its ADO state (``ado.milestone_states``) and each milestone still ahead (Dev complete, QA automation,
+  QA sign-off) is checked against the lead's planned date, so the alert names the stage the item is drifting in.
 * **Digest**: the Daily Lead Calibration Digest as JSON, Markdown and HTML.
 
 The evaluation date is the snapshot date itself, so evaluating a stored snapshot is
@@ -29,6 +31,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app import __version__, db
 from app.config import AdoConfig, AppConfig
+from app.services import milestones as ms
 from app.services.sync_service import is_excluded, to_local_date
 
 logger = logging.getLogger(__name__)
@@ -173,6 +176,105 @@ def _hours(value: float | None) -> str:
 
 
 @dataclass(frozen=True)
+class MilestoneCheck:
+    """One planned milestone of a work item, checked against the snapshot date."""
+
+    key: str
+    label: str
+    date: str | None
+    source: str | None  # "Manual" (the lead's sheet), an ADO field name for QA sign-off, or None
+    reached: bool  # from the ADO state (ado.milestone_states)
+    status: str  # ms.REACHED | ms.LATE | ms.AT_RISK | ms.ON_TRACK | ms.NO_DATE
+    working_days: int | None  # to the date; negative once it has passed; None when reached or undated
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"key": self.key, "label": self.label, "date": self.date, "source": self.source,
+                "reached": self.reached, "status": self.status, "working_days": self.working_days}
+
+
+def check_milestones(
+    item: Mapping[str, Any], cfg: AppConfig, today: date, calendar: WorkingCalendar
+) -> tuple[str, str, tuple[MilestoneCheck, ...]]:
+    """``(stage, drift status, checks)`` for one work item.
+
+    The drift status is the worst of the milestones still ahead: late if a date has passed, at risk if one is
+    within ``thresholds.deadline_warning_days``, on track if they are further away, no date if none has a date.
+    """
+    reached = ms.milestones_reached(item["state"], cfg.ado.milestone_states)
+    dates = ms.planned_dates(item)
+    checks = []
+    for index, (key, label) in enumerate(ms.MILESTONES):
+        day, source = dates[key]
+        status, days = ms.NO_DATE, None
+        if index < reached:
+            status = ms.REACHED
+        elif day is not None:
+            bucket, days = classify_horizon(
+                date.fromisoformat(day), today, calendar, cfg.thresholds.deadline_warning_days
+            )
+            status = {HZ_OVERDUE: ms.LATE, HZ_DUE_SOON: ms.AT_RISK}.get(bucket, ms.ON_TRACK)
+        checks.append(MilestoneCheck(key, label, day, source, index < reached, status, days))
+    ahead = [c.status for c in checks if not c.reached]
+    worst = next((s for s in (ms.LATE, ms.AT_RISK, ms.ON_TRACK) if s in ahead), ms.NO_DATE)
+    return ms.stage_for(reached), worst if ahead else ms.DONE, tuple(checks)
+
+
+def _and(parts: Sequence[str]) -> str:
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def milestone_alert(
+    item: Mapping[str, Any], stage: str, checks: Sequence[MilestoneCheck], deadline_warning_days: int
+) -> tuple[str, str, dict[str, Any]] | None:
+    """``(severity, summary, details)`` of the deadline-risk alert for an item, or None when nothing is due."""
+    late = [c for c in checks if c.status == ms.LATE]
+    soon = [c for c in checks if c.status == ms.AT_RISK]
+    if not late and not soon:
+        return None
+    focus = (late or soon)[0]
+    stage_label = ms.STAGE_LABELS[stage]
+    days = focus.working_days or 0
+    if focus.status == ms.LATE:
+        head = f"Drifting in {stage_label}: {focus.label} was due {focus.date}"
+        head += f", {_plural(-days, 'working day')} ago" if days else ""
+        others = [f"{c.label} ({c.date})" for c in late[1:]]
+        if others:
+            head += f"; {_and(others)} {'has' if len(others) == 1 else 'have'} passed too"
+    elif days == 0:
+        head = f"At risk in {stage_label}: {focus.label} is due today, {focus.date}"
+    else:
+        head = f"At risk in {stage_label}: {focus.label} is due {focus.date}, in {_plural(days, 'working day')}"
+    details = {
+        "title": item["title"],
+        "state": item["state"],
+        "stage": stage,
+        "stage_label": stage_label,
+        "milestone": focus.key,
+        "milestone_label": focus.label,
+        "target_date": focus.date,
+        "target_date_field": focus.source,
+        "working_days_to_target": days,
+        "overdue": focus.status == ms.LATE,
+        "late_milestones": [c.key for c in late],
+        "deadline_warning_days": deadline_warning_days,
+    }
+    severity = SEVERITY_HIGH if late else SEVERITY_MEDIUM
+    return severity, f"{head}; still {item['state']}", details
+
+
+def stage_summary(insights: Iterable[ItemInsight]) -> list[dict[str, Any]]:
+    """Items per stage and drift status (one row per stage, in workflow order)."""
+    counts: dict[str, Counter[str]] = defaultdict(Counter)
+    for ins in insights:
+        counts[ins.stage][ins.stage_status] += 1
+    return [
+        {"stage": key, "label": label, "items": sum(counts[key].values()),
+         **{status: counts[key].get(status, 0) for status, _ in ms.DRIFT_STATUSES}}
+        for key, label in ms.STAGES
+    ]
+
+
+@dataclass(frozen=True)
 class ItemInsight:
     work_item_id: int
     state_category: str
@@ -184,6 +286,9 @@ class ItemInsight:
     unchanged_snapshots: int  # consecutive snapshots (incl. today) with the same state and remaining work
     first_seen: str
     excluded: bool  # assignee matches ado.exclude_emails, so no alerts
+    stage: str = ms.STAGE_DEV  # from the ADO state: dev | qa_automation | qa_signoff | signed_off
+    stage_status: str = ms.NO_DATE  # late | at_risk | on_track | no_date | done
+    milestones: tuple[MilestoneCheck, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -413,6 +518,7 @@ def analyze_snapshot(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: st
             last_activity, source = date.fromisoformat(run_start), "first_seen"
         target = date.fromisoformat(item["target_date"]) if item["target_date"] else None
         horizon, to_target = classify_horizon(target, today, calendar, t.deadline_warning_days)
+        stage, stage_status, checks = check_milestones(item, cfg, today, calendar)
         email = item["assigned_to_email"]
         insights[wid] = ItemInsight(
             work_item_id=wid,
@@ -425,12 +531,14 @@ def analyze_snapshot(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: st
             unchanged_snapshots=unchanged,
             first_seen=rows[0]["snapshot_date"],
             excluded=bool(email) and is_excluded(email, cfg.ado.exclude_emails),
+            stage=stage,
+            stage_status=stage_status,
+            milestones=checks,
         )
 
     # ---------------------------------------------------------------- alerts
     by_id = {i["work_item_id"]: i for i in items}
     committed = _fold(cfg.ado.committed_states)
-    finishing = _fold(cfg.ado.closing_states) | _fold(cfg.ado.closed_states)
     alerts: list[DriftAlert] = []
     stalled: set[int] = set()
     for item in items:
@@ -463,29 +571,12 @@ def analyze_snapshot(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: st
                     "stall_days_limit": t.stall_days_limit,
                 },
             ))
-        if ins.horizon in (HZ_OVERDUE, HZ_DUE_SOON) and state.strip().casefold() not in finishing:
-            days = ins.working_days_to_target or 0
-            if ins.horizon == HZ_OVERDUE:
-                when = f"passed {_plural(-days, 'working day')} ago" if days else "has passed"
-            elif days == 0:
-                when = "is due today"
-            else:
-                when = f"is {_plural(days, 'working day')} away"
+        risk = milestone_alert(item, ins.stage, ins.milestones, t.deadline_warning_days)
+        if risk is not None:
+            severity, summary, details = risk
             alerts.append(DriftAlert(
-                alert_type=ALERT_DEADLINE,
-                severity=SEVERITY_HIGH if ins.horizon == HZ_OVERDUE else SEVERITY_MEDIUM,
-                member_email=email,
-                work_item_id=wid,
-                summary=f"Target date {item['target_date']} {when}; still {state}",
-                details={
-                    "title": item["title"],
-                    "state": state,
-                    "target_date": item["target_date"],
-                    "target_date_field": item["target_date_field"],
-                    "working_days_to_target": days,
-                    "overdue": ins.horizon == HZ_OVERDUE,
-                    "deadline_warning_days": t.deadline_warning_days,
-                },
+                alert_type=ALERT_DEADLINE, severity=severity, member_email=email, work_item_id=wid,
+                summary=summary, details=details,
             ))
 
     # ---------------------------------------------------------------- members and deltas
@@ -659,6 +750,7 @@ def build_digest(
         ),
     )
     horizon = Counter(ins.horizon for ins in analysis.insights.values())
+    stages = stage_summary(ins for ins in analysis.insights.values() if not ins.excluded)
     t = cfg.thresholds
     return {
         "digest_date": analysis.snapshot_date,
@@ -694,10 +786,13 @@ def build_digest(
             },
             "overdue": horizon.get(HZ_OVERDUE, 0),
             "due_soon": horizon.get(HZ_DUE_SOON, 0),
+            "late": sum(row[ms.LATE] for row in stages),
+            "at_risk": sum(row[ms.AT_RISK] for row in stages),
             "missing_target_dates": horizon.get(HZ_MISSING, 0),
             "unassigned_items": len(analysis.unassigned_item_ids),
         },
         "alerts": alerts,
+        "stages": stages,
         "members": members,
         "unassigned_alerts": by_member.get(None, []),
         "missing_target_dates": [
@@ -739,6 +834,11 @@ def render_markdown(payload: Mapping[str, Any]) -> str:
         f"{c['overdue']} overdue · {_plural(c['missing_target_dates'], 'missing target date')} · "
         f"{c['unassigned_items']} unassigned",
         "",
+    ]
+    drift_line = stage_drift_line(payload)
+    if drift_line:
+        lines += [f"**Stage drift**: {drift_line}", ""]
+    lines += [
         "## Needs attention",
         "",
     ]
@@ -792,6 +892,19 @@ def render_markdown(payload: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def stage_drift_line(payload: Mapping[str, Any]) -> str:
+    """'3 late (Dev 2 · QA automation 1) · 1 at risk', or '' when nothing is late or at risk."""
+    c, stages = payload["counts"], payload.get("stages") or []
+    parts = []
+    if c.get("late"):
+        parts.append(f"{c['late']} late (" + " · ".join(f"{r['label']} {r[ms.LATE]}" for r in stages if r[ms.LATE])
+                     + ")")
+    if c.get("at_risk"):
+        parts.append(f"{c['at_risk']} at risk (" + " · ".join(f"{r['label']} {r[ms.AT_RISK]}" for r in stages
+                                                               if r[ms.AT_RISK]) + ")")
+    return " · ".join(parts)
+
+
 def digest_provenance(payload: Mapping[str, Any]) -> str:
     if payload.get("uses_standups"):
         return ("Generated by the Delivery Governance Engine from Azure DevOps snapshots and Circleback standups. "
@@ -819,6 +932,7 @@ def render_html(payload: Mapping[str, Any], cfg: AppConfig) -> str:
         severity_labels=SEVERITY_LABELS,
         workitem_url=workitem_base_url(cfg),
         in_progress=CAT_IN_PROGRESS,
+        stage_drift=stage_drift_line(payload),
     )
 
 
