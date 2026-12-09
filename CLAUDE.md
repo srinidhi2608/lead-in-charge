@@ -21,7 +21,7 @@ python -m app.cli evaluate-drift [--date D] [--markdown]  # drift alerts + daily
 python -m app.cli ingest-circleback [--file F.json]... [--force]  # standups → LLM reconciliation (Phase 3)
 python -m app.cli notify [--dry-run]               # digest + member check-ins for the current mode (Phase 4)
 python -m app.cli run-daily [--dry-run]            # sync → standups → drift → notifier, in order (Phase 4)
-python -m app.cli weekly-report --member EMAIL [--week D] [--format text|csv|json] [--output F]  # weekly summary
+python -m app.cli weekly-report --member EMAIL [--week D] [--format text|csv|json] [--output F] [--gist|--rewrite-gist] [--daily]  # weekly summary
 python -m app.cli backup-db [--to F]               # online backup to data/backups/ (never overwrites)
 python -m app.cli export-target-dates [--output F] # work items as a CSV sheet with the three milestone date columns
 python -m app.cli import-target-dates F|- [--dry-run]  # read the edited sheet back (all or nothing)
@@ -73,9 +73,10 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
    writes as if it were the lead.
 5. **Deterministic logic comes first.** Snapshot diffs, working-day stall counts,
    WIP inflation and deadline proximity are plain Python. The LLM is used only
-   for structured JSON extraction from Circleback notes. Its output is validated
-   with Pydantic, retried once, and on a second failure the pipeline records the
-   failure and carries on.
+   for structured JSON from Circleback notes: each meeting's extraction, and the
+   weekly gist written from one member's own extracted standup lines. Its output
+   is validated with Pydantic, retried once, and on a second failure the pipeline
+   records the failure and carries on.
 
 ## Engineering conventions
 
@@ -115,12 +116,21 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
   `SendPermit` comes only from `issue_send_permit()`, and `GraphClient.send_mail()` re-checks the three locks
   itself: never add a send path that bypasses either check. `governance_mode()` is the single source of the mode.
 - Weekly member summaries (`app/services/weekly_report.py`) list only the work items the member mentioned in
-  their own standup extractions; assigned work they did not mention never appears. Keep them concise: one
-  line per item (its latest update, cut by `brief()`, and its end-of-week ADO state), extras only when present,
-  and the day-by-day rows folded away (they stay the CSV/TSV content). ADO snapshots only add the
-  mentioned items' end-of-week state and logged hours. They are rebuilt from stored data with no LLM call, no
-  network call and no new table, so the same week always gives the same result. A summary holds only that
-  member's standup lines and action items; excluded members have none.
+  their own standup extractions; assigned work they did not mention never appears. Keep them concise: a short
+  overview, one line per item (the gist of the week, else its latest update cut by `brief()`, and its
+  end-of-week ADO state), extras only when present, and the day-by-day lines folded away. CSV/TSV rows are one
+  per item for the week (`rows=daily` / `--daily` gives the day-by-day lines). ADO snapshots only add the
+  mentioned items' end-of-week state and logged hours. Building a summary reads stored data only (no LLM or
+  network call), so the same data always gives the same result. A summary holds only that member's standup
+  lines and action items; excluded members have none.
+- The weekly gist (`app/services/weekly_gist.py`) is the LLM's only other job. Its prompt holds one member's own
+  standup updates for one week (by item, plus their blockers and unplanned work): no ADO data, names or emails.
+  The reply is validated (known ids; a gist that only repeats the title or shares no word with the item's
+  updates is refused), retried once, then kept item by item. `write_weekly_gist()` is the only caller: it
+  reads, closes the database, calls the LLM, and saves one row in `weekly_gists` keyed by the hash of the
+  prompt's input (`GistInput.key`), so the same standups always show the same gist and new ones make it out of
+  date. Only the page (on open, when missing), `POST /api/reports/weekly/gist` and `weekly-report --gist` call
+  it. A failed rewrite keeps the stored gist. Bump `GIST_VERSION` when the prompt or checks change.
   CSV/TSV cells go through `excel_safe()` (a leading `= + - @` gets `'`). The engine never emails a summary: the
   page offers copy, CSV, print and a `mailto:` link for the lead's own mail client.
 - Milestone dates (Dev complete, QA automation, QA sign-off) from the lead's sheet (`app/services/target_dates.py`,

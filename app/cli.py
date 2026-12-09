@@ -78,6 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
     weekly.add_argument("--week", type=_iso_date, help="Any day of the week (YYYY-MM-DD; default: this week)")
     weekly.add_argument("--format", choices=("text", "csv", "json"), default="text")
     weekly.add_argument("--output", type=Path, metavar="PATH", help="Write to this file instead of standard output")
+    weekly.add_argument("--gist", action="store_true",
+                        help="Have the LLM write the gist of the week first, if none is written for these standups")
+    weekly.add_argument("--rewrite-gist", action="store_true", help="Have the LLM write a new gist of the week first")
+    weekly.add_argument("--daily", action="store_true", help="CSV: one row per standup line instead of per item")
     export_td = sub.add_parser(
         "export-target-dates",
         help="Write the latest work items as a CSV sheet with Dev complete, QA automation and QA sign-off columns",
@@ -158,18 +162,26 @@ def ingest_circleback(cfg: AppConfig, db_path: str, *, files: list[Path] | None,
 
 
 def weekly_report(cfg: AppConfig, db_path: str, *, member: str, week: str | None, fmt: str,
-                  output: Path | None) -> int:
+                  output: Path | None, gist: bool = False, rewrite_gist: bool = False, daily: bool = False) -> int:
     db.init_db(db_path)
     rc.recheck_stored_standups(cfg, db_path)  # rows stored before the mention check get it (no LLM)
     today = _today(cfg)
     try:
         span = wr.Week.parse(week, today)
-        with db.session(db_path) as conn:
-            report = wr.build_weekly_report(conn, cfg, member, span, today=today)
+        if gist or rewrite_gist:
+            result = wr.write_weekly_gist(cfg, Secrets(), db_path, member, span, today=today, rewrite=rewrite_gist)
+            report = result.report
+            if result.status == "failed":
+                print(f"The LLM could not write the gist: {result.error}", file=sys.stderr)
+        else:
+            with db.session(db_path) as conn:
+                report = wr.build_weekly_report(conn, cfg, member, span, today=today)
     except (wr.WeekError, wr.UnknownMemberError) as exc:
         print(f"WEEKLY REPORT FAILED: {exc}", file=sys.stderr)
         return 2
-    rendered = {"text": wr.render_text, "csv": wr.render_csv}.get(fmt, lambda r: json.dumps(r, indent=2) + "\n")(report)
+    layout = wr.LAYOUT_DAILY if daily else wr.LAYOUT_WEEK
+    renderers = {"text": wr.render_text, "csv": lambda r: wr.render_csv(r, layout)}
+    rendered = renderers.get(fmt, lambda r: json.dumps(r, indent=2) + "\n")(report)
     if output:
         output.write_text(rendered, encoding="utf-8", newline="")
         print(f"Wrote {output}")
@@ -329,7 +341,8 @@ def main(argv: list[str] | None = None) -> int:
         return import_target_dates(cfg, db_path, args.file, dry_run=args.dry_run)
 
     if args.command == "weekly-report":
-        return weekly_report(cfg, db_path, member=args.member, week=args.week, fmt=args.format, output=args.output)
+        return weekly_report(cfg, db_path, member=args.member, week=args.week, fmt=args.format, output=args.output,
+                             gist=args.gist, rewrite_gist=args.rewrite_gist, daily=args.daily)
 
     if args.command == "run-daily":
         db.init_db(db_path)

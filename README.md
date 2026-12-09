@@ -56,7 +56,7 @@ These rules are enforced in code and covered by tests. Configuration cannot turn
 | Local LLM by default | Any provider other than `ollama` is refused at startup and again before each call, unless `llm.allow_external_api: true`. With `llm.redact_emails: true`, emails become `MEMBER_n` tokens before an external call. |
 | Email is dry run or draft by default | `sendMail` is only reachable when `leave_mode.enabled`, `leave_mode.auto_send_outlook` **and** "today (lead time zone) is inside `[start_date, end_date]`" all hold. The notifier checks this to get a one-off send permit, and the Graph client checks it again before every send. |
 | Check-ins are always transparent | Fixed subject prefix `[Automated Delivery Check-in | Lead OOO]` (a code constant), an "automated message" disclosure, the acting backup always in CC, no first-person wording, a per-member cooldown. |
-| Deterministic first | Stalls, WIP inflation, deadline proximity and snapshot diffs are plain Python. The LLM only turns standup notes into validated JSON; a bad answer is retried once, then recorded as failed. |
+| Deterministic first | Stalls, WIP inflation, deadline proximity and snapshot diffs are plain Python. The LLM only turns standup notes into validated JSON (each meeting's extraction, and the weekly gist written from a member's own extracted lines); a bad answer is retried once, then recorded as failed. |
 | Local dashboard | Published on `127.0.0.1` only. State-changing routes refuse cross-site browser requests. |
 
 ## Quick start (Docker)
@@ -567,20 +567,21 @@ corrects it and copies it into the tracker their people manager reads.
    glance** grid shows the last four weeks for everyone; each cell opens that person's summary.
 2. The summary is short:
    - one line for the week: items discussed, how many were completed, hours logged in ADO and blockers;
+   - **The week in brief**: one or two sentences on the week, written by the LLM ([the gist](#the-gist-of-the-week));
    - **Work items they talked about**: only the items the standups refer to ([checked](#only-items-the-standup-talks-about)),
-     completed first, one row each: the **latest** update in the member's own words (see
-     [where updates come from](#where-updates-come-from); whole sentences, about 140 characters), the days it came
-     up, and its state in
-     ADO at the end of the week (resolved this week, closed or moved off the board, open, or reassigned) with the
-     hours logged (the increase in *Completed Work*). Work assigned to them that they did not mention is **not**
-     listed;
+     completed first, one row each: **the gist of the week's updates on it** (what got done and where it stands, in
+     one line, instead of the same words repeated day after day), the days it came up, and its state in ADO at the
+     end of the week (resolved this week, closed or moved off the board, open, or reassigned) with the hours logged
+     (the increase in *Completed Work*). Work assigned to them that they did not mention is **not** listed;
    - **Also from the standups**, only when there is something: blockers, unplanned work and follow-ups (the
      meeting's action items assigned to them);
-   - folded away: **Day by day**, one dated row per standup line in the column order of a typical activity sheet
-     (Date, Day, Member, Work item, Title, Update, Category, ADO state at week end), and **How this was built**.
+   - folded away: **Day by day**, each standup line as it was said ([where updates come from](#where-updates-come-from)),
+     with its own CSV link, and **How this was built**.
 3. Share it:
-   - **Copy rows for Excel** copies the Day by day rows as tab-separated rows that paste straight into a sheet;
-     **Download CSV** gives the same rows as a file (UTF-8, opens in Excel);
+   - **Copy rows for Excel** copies one row per work item for the week (Week of, Member, Work item, Title, Update,
+     Category, ADO state at week end, Days mentioned), then one per blocker, unplanned job and follow-up, as
+     tab-separated rows that paste straight into a sheet; the Update column is the item's gist. **Download CSV**
+     gives the same rows as a file (UTF-8, opens in Excel);
    - **Copy as text** copies the short summary for an email or chat: one line per item, then blockers, unplanned
      work and follow-ups;
    - **Email to …** opens *your own* mail client with the summary addressed to the person (if it is too long for a
@@ -590,10 +591,9 @@ corrects it and copies it into the tracker their people manager reads.
 How it is built:
 
 - From the standup extractions already stored in `pulse_history.db`: the LLM turned each Circleback meeting into
-  JSON when it was ingested. Generating a summary makes no LLM call and no network call, so the same week always
-  gives the same result, and any past week can be regenerated. The ADO state and hours come from the stored daily
-  snapshots, for the mentioned items only. The updates are the member's own lines from the stored meeting notes
-  ([where updates come from](#where-updates-come-from)).
+  JSON when it was ingested. The ADO state and hours come from the stored daily snapshots, for the mentioned items
+  only. The updates are the member's own lines from the stored meeting notes
+  ([where updates come from](#where-updates-come-from)); the gist is written from those lines and stored.
 - Summaries need Circleback (`circleback.enabled: true` and ingested standups). With it off they are empty.
 - "Resolved this week" means the item moved into a closing state between the last sync before Monday and the
   last sync of the week. An item that leaves the active board is shown as "closed or moved off the board".
@@ -606,6 +606,31 @@ How it is built:
 - Every summary starts with a note that it was generated automatically and must be checked before use.
 
 The same summary is available from the CLI (`weekly-report`) and the API (`/api/reports/weekly`).
+
+### The gist of the week
+
+Standups repeat themselves ("working on the retry policy", "still on the retry policy, PR soon", "PR raised"). The
+activity tracker needs one line per item saying what got done, so the LLM writes it:
+
+- **When**: the first time a summary page opens for a member and week with standup updates, it asks the LLM (one
+  call) and reloads with the gist. The gist is stored (table `weekly_gists`) with a key of the standup lines it was
+  written from, so the page, the copied rows, the CSV and the text show the same gist every time, with no further
+  call. A new standup for that week makes it out of date, and the next visit writes a new one. **Rewrite** asks for
+  a new wording; if that fails, the gist that was there stays.
+- **What the LLM sees**: only that member's own standup updates for the week, grouped by work item, and the
+  blockers and unplanned work they reported. No ADO data, no names, no emails (with an external provider and
+  `llm.redact_emails`, any email in the notes is replaced before the call). It uses the provider in `llm.*`, under
+  the same rules as the standup extraction.
+- **Checks**: the reply must be JSON with a gist per listed item. A gist for an item that was not listed is dropped;
+  one that only repeats the title, or shares no word with that item's updates, is refused. One retry with the
+  reasons; then each item without a valid gist shows its latest standup update, marked *standup words*. If nothing
+  valid comes back, the page says the LLM could not write the gist, keeps the standup words, and offers **Try
+  again** (it does not retry on its own).
+- **Without the LLM** (unreachable, or no standup update says more than the title): the summary still works, with
+  the latest standup update on each line, as before.
+- From the CLI: `weekly-report --gist` writes the gist first when it is missing (`--rewrite-gist` for a new one);
+  without either, the CLI only reads the stored gist. `POST /api/reports/weekly/gist?member=…&week=…[&rewrite=true]`
+  is what the page calls.
 
 ## Dashboard
 
@@ -668,7 +693,7 @@ Run inside the container with `docker compose exec governance-agent python -m ap
 | `ingest-circleback [--file F.json]… [--force]` | Poll Circleback, or import meeting JSON files, and reconcile. `--force` re-runs finished reconciliations. |
 | `notify [--dry-run]` | Run the notifier in the current mode. `--dry-run` never calls Outlook. |
 | `run-daily [--dry-run]` | Sync, ingest, evaluate, notify. `--dry-run` applies to the notifier step. |
-| `weekly-report --member EMAIL [--week YYYY-MM-DD] [--format text\|csv\|json] [--output PATH]` | A member's weekly summary. `--week` is any day of the week (default: this week). |
+| `weekly-report --member EMAIL [--week YYYY-MM-DD] [--format text\|csv\|json] [--output PATH] [--gist\|--rewrite-gist] [--daily]` | A member's weekly summary. `--week` is any day of the week (default: this week). `--gist` has the LLM write [the gist of the week](#the-gist-of-the-week) first when none is stored for the current standups; `--rewrite-gist` always writes a new one. `--daily`: CSV with one row per standup line instead of one per item. |
 | `export-target-dates [--output PATH]` | The milestone dates sheet (CSV) for the latest snapshot. |
 | `import-target-dates FILE [--dry-run]` | Read an edited sheet (`-` reads standard input), then evaluate drift again. `--dry-run` shows the changes and saves nothing. Exit 2 with every problem listed if the file is refused. |
 
@@ -699,8 +724,9 @@ with 403; `curl` and scripts are unaffected.
 | `POST /api/notify/run?dry_run=` | Run the notifier. 409 if already running or the snapshot is not evaluated; 502 if a check-in failed. |
 | `GET /api/notifications?limit=&status=&recipient=` | The notification audit, newest first. |
 | `GET /api/governance` | Mode, locks, Outlook status, schedule and notifier settings. |
-| `GET /api/reports/weekly?member=&week=&format=json\|csv\|text` | A member's weekly summary. `week` is any day of the week (default: this week). 404 for an unknown or excluded member, 400 for an invalid or future week. |
+| `GET /api/reports/weekly?member=&week=&format=json\|csv\|text&rows=week\|daily` | A member's weekly summary, with the stored gist (no LLM call). `week` is any day of the week (default: this week). CSV `rows=week` (default) gives one row per item, `rows=daily` one per standup line. 404 for an unknown or excluded member, 400 for an invalid or future week. |
 | `GET /api/reports/weekly/overview?weeks=` | Per-member totals for the last 1 to 12 weeks (default 4). |
+| `POST /api/reports/weekly/gist?member=&week=&rewrite=` | Has the LLM write [the gist of the week](#the-gist-of-the-week) (one call, stored) unless one is stored for the current standups; `rewrite=true` writes a new one. Returns `state` (`ready`, `failed`, `none`), whether the LLM was called, and the error; 502 when the attempt failed. |
 | `GET /reports/weekly?member=&week=` | The printable weekly summary page. |
 
 ## Corporate proxies and TLS inspection
@@ -739,7 +765,9 @@ store.
     upload; each upload is also listed in `/api/sync/runs`). Dates from the earlier single-date sheet were moved
     to QA sign-off when the schema migrated;
   - the Overview settings: the emails of members marked inactive (with the date), and the stage picked for each
-    ADO state.
+    ADO state;
+  - the gist of each member's week (the latest attempt per member and week, with the LLM used and a key of the
+    standup lines it was written from).
 
   The schema migrates itself on startup.
 - **Back up** with `backup-db`. It uses SQLite's online backup, so the copy is consistent even while the app is

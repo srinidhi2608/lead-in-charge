@@ -260,12 +260,22 @@ def test_csv_and_tsv_are_safe_to_open_in_excel(week_board: Path, cfg: AppConfig)
     text = wr.render_csv(report)
     assert text.startswith("﻿")
     rows = list(csv.reader(io.StringIO(text.lstrip("﻿"))))
-    assert rows[0] == list(wr.ROW_COLUMNS) and len(rows) == len(report["rows"]) + 1
-    design = next(r for r in rows if r[3] == "#103")
-    assert design[4] == "'" + FORMULA_TITLE  # never evaluated as a formula
-    assert design[5] == "Reviewed the design with QA"  # tabs and newlines flattened
+    # One row per item for the week, then the blocker, the unplanned job and the follow-up.
+    assert rows[0] == list(wr.WEEK_COLUMNS) and len(rows) == 1 + 5 + 3 == len(report["week_rows"]) + 1
+    design = next(r for r in rows if r[2] == "#103")
+    assert design[3] == "'" + FORMULA_TITLE  # never evaluated as a formula
+    assert design[4] == "Reviewed the design with QA"  # tabs and newlines flattened
+    retry = next(r for r in rows if r[2] == "#101")
+    assert retry == [MON, "Alex Alpha", "#101", "Checkout <b>retry</b> flow", "Fixed the flaky retry test",
+                     wr.CAT_UPDATE, "Resolved", "Mon, Tue"]
+    assert next(r for r in rows if r[2] == "#999")[4] == wr.MENTIONED
+    assert [r[5] for r in rows[6:]] == [wr.CAT_BLOCKER, wr.CAT_UNPLANNED, wr.CAT_FOLLOW_UP]
+    assert rows[7][4:] == ["Helped support with a production incident", wr.CAT_UNPLANNED, "", "Mon, Tue"]
     tsv = wr.render_tsv(report).splitlines()
-    assert len(tsv) == len(rows) and all(line.count("\t") == len(wr.ROW_COLUMNS) - 1 for line in tsv)
+    assert len(tsv) == len(rows) and all(line.count("\t") == len(wr.WEEK_COLUMNS) - 1 for line in tsv)
+    daily = list(csv.reader(io.StringIO(wr.render_csv(report, wr.LAYOUT_DAILY).lstrip("﻿"))))
+    assert daily[0] == list(wr.DAILY_COLUMNS) and len(daily) == len(report["rows"]) + 1
+    assert [r[5] for r in daily if r[3] == "#101"] == ["Wrote the retry tests", "Fixed the flaky retry test"]
     assert wr.excel_safe("+1 555") == "'+1 555" and wr.excel_safe("@user") == "'@user" and wr.excel_safe(3.0) == "3"
     assert wr.filename(report, "csv") == "weekly-summary-dev.alpha-2026-12-07.csv"
 
@@ -278,6 +288,7 @@ def test_text_summary_is_short_one_line_per_item(week_board: Path, cfg: AppConfi
         "\n"
         "5 items discussed in 2 standups · 2 completed · 6h logged in ADO · 1 blocker\n"
         "1 standup could not be read and is missing.\n"
+        "The gist is not written yet: each item shows its latest standup update.\n"
         "\n"
         "Completed\n"
         "- #101 Checkout <b>retry</b> flow (Active → Resolved, 6h): Fixed the flaky retry test\n"
@@ -415,12 +426,14 @@ def test_report_page_is_concise(week_board: Path, cfg: AppConfig, frozen_today: 
     items = html[html.index('<table class="items">'):]
     items = items[: items.index("</table>")]
     assert items.count("<tr>") == 1 + 5  # header + one row per item
+    assert "<th>Latest standup update</th>" in items  # no gist written yet
     assert "Fixed the flaky retry test" in items and "Wrote the retry tests" not in items  # latest update only
     assert "Active → Resolved, 6h" in items and "Reassigned to Blair Bravo" in items and "Left the board" in items
     assert "<h2>Also from the standups</h2>" in html and "Waiting for vendor API keys" in html
     # The day-by-day lines and the notes are there, folded away.
     lines = len(report_for(week_board, cfg)["rows"])
     assert f"<details class=\"card\">\n    <summary>Day by day: {lines} standup lines" in html and lines == 10
+    assert "/api/reports/weekly?member=dev.alpha@example.com&amp;week=2026-12-07&amp;format=csv&amp;rows=daily" in html
     assert "<details class=\"card\" open" not in html and "<summary>How this was built</summary>" in html
 
 
@@ -463,6 +476,9 @@ def test_cli_weekly_report_and_backup(week_board: Path, config_dict: dict, tmp_p
     assert capsys.readouterr().out.startswith("Weekly summary: Alex Alpha")
     out_file = tmp_path / "alex.csv"
     assert cli.main([*base, "weekly-report", "--member", ALEX, "--week", MON, "--format", "csv",
+                     "--output", str(out_file)]) == 0
+    assert out_file.read_text(encoding="utf-8-sig").startswith("Week of,Member,Work item,Title,Update")
+    assert cli.main([*base, "weekly-report", "--member", ALEX, "--week", MON, "--format", "csv", "--daily",
                      "--output", str(out_file)]) == 0
     assert out_file.read_text(encoding="utf-8-sig").startswith("Date,Day,Member,Work item")
     assert cli.main([*base, "weekly-report", "--member", "nobody@example.com"]) == 2

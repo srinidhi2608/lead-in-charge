@@ -365,7 +365,8 @@ def build_user_prompt(
     return "\n".join(parts)
 
 
-def _error_summary(exc: Exception) -> str:
+def error_summary(exc: Exception) -> str:
+    """A short, single-line description of why an LLM reply was rejected."""
     if isinstance(exc, ValidationError):
         text = "; ".join(f"{'.'.join(str(p) for p in e['loc']) or 'reply'}: {e['msg']}" for e in exc.errors()[:5])
     else:
@@ -409,7 +410,7 @@ def extract_standup(
         try:
             extraction = StandupExtraction.model_validate(llm.complete_json(SYSTEM_PROMPT, prompt, redactor=redactor))
         except (LLMResponseError, ValidationError) as exc:
-            error = _error_summary(exc)
+            error = error_summary(exc)
             prompt = corrective_prompt(user_prompt, error)
             continue
         kept: dict[int, MatchedItem] = {}

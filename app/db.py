@@ -254,6 +254,27 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
+    # 10: the gist of a member's week, written by the LLM from their own standup updates (weekly summaries). One row
+    #     per member and week: the last attempt, with the key of the standup lines it was written from, so the same
+    #     lines always show the same gist and new standups make it out of date.
+    (
+        """
+        CREATE TABLE weekly_gists (
+            member_email TEXT NOT NULL,
+            week_start   TEXT NOT NULL,
+            input_key    TEXT NOT NULL,
+            status       TEXT NOT NULL CHECK (status IN ('success', 'failed')),
+            gist_json    TEXT NOT NULL DEFAULT '{}',
+            error        TEXT,
+            attempts     INTEGER NOT NULL DEFAULT 0,
+            llm_provider TEXT,
+            llm_model    TEXT,
+            llm_mode     TEXT,
+            created_at   TEXT NOT NULL,
+            PRIMARY KEY (member_email, week_start)
+        )
+        """,
+    ),
 )
 
 LATEST_SCHEMA_VERSION = len(MIGRATIONS)
@@ -699,6 +720,40 @@ def save_state_stages(
     )
     conn.executemany("DELETE FROM state_stages WHERE state_key = ?",
                      [(state.strip().casefold(),) for state in sorted(clear)])
+
+
+# =========================================================================== weekly gists (migration 10)
+
+_GIST_COLUMNS = ("member_email", "week_start", "input_key", "status", "gist_json", "error", "attempts",
+                 "llm_provider", "llm_model", "llm_mode", "created_at")
+
+
+def weekly_gists(conn: sqlite3.Connection, week_start: str) -> dict[str, dict[str, Any]]:
+    """The stored gists of one week: ``member email → row`` with ``gist`` parsed from JSON."""
+    rows = conn.execute(f"SELECT {', '.join(_GIST_COLUMNS)} FROM weekly_gists WHERE week_start = ?", (week_start,))
+    out = {}
+    for r in rows:
+        row = dict(r)
+        try:
+            row["gist"] = json.loads(row.pop("gist_json") or "{}")
+        except ValueError:
+            row["gist"] = {}
+        out[row["member_email"]] = row
+    return out
+
+
+def save_weekly_gist(conn: sqlite3.Connection, row: Mapping[str, Any]) -> None:
+    """Store a member's gist for a week, replacing the previous attempt. Run inside a transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("save_weekly_gist() must run inside db.transaction()")
+    values = {**{c: None for c in _GIST_COLUMNS}, **row,
+              "member_email": str(row["member_email"]).lower(),
+              "gist_json": json.dumps(row.get("gist") or {}, ensure_ascii=False, sort_keys=True)}
+    conn.execute(
+        f"INSERT OR REPLACE INTO weekly_gists ({', '.join(_GIST_COLUMNS)}) "
+        f"VALUES ({', '.join('?' for _ in _GIST_COLUMNS)})",
+        [values[c] if c != "attempts" else int(values[c] or 0) for c in _GIST_COLUMNS],
+    )
 
 
 def first_data_date(conn: sqlite3.Connection) -> str | None:

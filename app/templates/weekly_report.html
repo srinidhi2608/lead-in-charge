@@ -51,6 +51,8 @@
          border: 1px solid var(--btn); background: var(--btn); color: var(--btn-ink); display: inline-block; }
   .btn:hover { text-decoration: none; }
   .btn.secondary { background: var(--surface); color: var(--ink); border-color: var(--border); }
+  .btn.small { font-size: 12.5px; padding: 3px 10px; }
+  .btn:disabled { opacity: .55; cursor: progress; }
   #copy-status { color: var(--ink-2); font-size: 13px; }
 
   .glance { font-size: 15px; margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
@@ -80,6 +82,9 @@
   dl.also dd div + div { margin-top: 2px; }
   details.card > summary { padding: 11px 16px; cursor: pointer; font-weight: 650; font-size: 14px; }
   details.card[open] > summary { border-bottom: 1px solid var(--grid); }
+  .card > .head.row { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; justify-content: space-between; }
+  .overview { font-size: 15px; margin: 0 0 6px; max-width: 76ch; }
+  .gist-status { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
   ul.plain { margin: 0; padding-left: 18px; }
   ul.plain li + li { margin-top: 4px; }
   footer { color: var(--ink-2); font-size: 12px; padding: 0 28px 24px; }
@@ -87,7 +92,7 @@
 
   @media print {
     :root { color-scheme: light; --page: #ffffff; --surface: #ffffff; --ink: #000000; --ink-2: #444444; }
-    header .back, .switch, .actions, footer { display: none; }
+    header .back, .switch, .actions, footer, .gist-status { display: none; }
     header, main { padding-left: 0; padding-right: 0; }
     .card { break-inside: avoid; }
     details.card:not([open]) { display: none; }
@@ -144,19 +149,34 @@
     {% if t.blockers %}<span class="sev st-warning">{{ icon('warning') }}{{ t.blockers }} blocker{{ '' if t.blockers == 1 else 's' }}</span>{% endif %}
   </p>
   {% for c in caveats(r) %}<p class="caveat">{{ c }}</p>{% endfor %}
+  {% set g = r.gist %}
+  {% set ready = g.state == 'ready' %}
+
+  {% if g.state != 'none' %}
+  <section class="card" id="gist" data-state="{{ g.state }}" data-url="{{ gist_url }}">
+    <div class="head row"><h2>The week in brief</h2></div>
+    <div class="body">
+      {% if g.overview %}<p class="overview">{{ g.overview }}</p>{% endif %}
+      <div class="gist-status">
+        <span class="field gist-message" role="status" aria-live="polite">{% if ready %}Written by the LLM ({{ g.llm.provider }} · {{ g.llm.model }}) from {{ g.updates }} standup update{{ '' if g.updates == 1 else 's' }}{% if gist_written %}, {{ gist_written }}{% endif %}.{% if g.items_written < g.items_to_write %} {{ g.items_to_write - g.items_written }} item{{ '' if g.items_to_write - g.items_written == 1 else 's' }} kept the standup words.{% endif %}{% elif g.state == 'failed' %}The LLM could not write the gist: {{ g.error }}. Each item shows its latest standup update.{% else %}{% if g.outdated %}New standup notes came in since the gist was written. {% endif %}No gist yet: each item shows its latest standup update.{% endif %}</span>
+        <button type="button" class="btn secondary small" data-gist>{% if ready %}Rewrite{% elif g.state == 'failed' %}Try again{% else %}Write the gist{% endif %}</button>
+      </div>
+    </div>
+  </section>
+  {% endif %}
 
   <section class="card">
     <div class="head"><h2>Work items {{ r.member.name }} talked about</h2>
-      <p class="subtitle">Only items the standups refer to, completed first, with the latest update. Other work assigned to them in ADO is not listed.</p></div>
+      <p class="subtitle">{% if ready %}One line per item: the gist of the week's standup updates on it{% else %}Only items the standups refer to, with the latest standup update{% endif %}. Completed first. Other work assigned to them in ADO is not listed.</p></div>
     {% if r['items'] %}
     <div class="table-wrap"><table class="items">
-      <thead><tr><th>Work item</th><th>Latest update</th><th>ADO at week end</th></tr></thead>
+      <thead><tr><th>Work item</th><th>{{ 'This week' if ready else 'Latest standup update' }}</th><th>ADO at week end</th></tr></thead>
       <tbody>
       {% for i in r['items'] %}
         <tr>
           <td><a href="{{ i.url }}" target="_blank" rel="noopener noreferrer">#{{ i.work_item_id }}</a> {{ i.title }}</td>
-          <td>{% if i.latest and i.latest.summary %}{{ i.latest.summary }}{% else %}<span class="muted">Mentioned, no details</span>{% endif %}
-            <div class="field">{% for d in i.days %}{{ day_label(d)[:3] }}{% if not loop.last %}, {% endif %}{% endfor %}</div></td>
+          <td>{% if i.line %}{{ i.line }}{% else %}<span class="muted">Mentioned, no details</span>{% endif %}
+            <div class="field">{% for d in i.days %}{{ day_label(d)[:3] }}{% if not loop.last %}, {% endif %}{% endfor %}{% if ready and i.line_source == 'standup' %} · standup words{% endif %}</div></td>
           <td class="board">{% if i.completed %}<span class="sev st-good">{{ icon('good') }}{{ 'Resolved' if i.status == 'resolved' else 'Closed' }}</span>
                 <div class="field">{% if i.status == 'resolved' %}{{ i.board_brief }}{% else %}Left the board this week{% if i.hours_logged %}, {{ '%g'|format(i.hours_logged) }}h{% endif %}{% endif %}</div>
               {% elif i.status == 'not_on_board' %}<span class="muted">Not in ADO</span>
@@ -183,8 +203,9 @@
   {% endif %}
 
   <details class="card">
-    <summary>Day by day: {{ r.rows|length }} standup line{{ '' if r.rows|length == 1 else 's' }} <span class="field">(what <b>Copy rows for Excel</b> and the CSV contain)</span></summary>
+    <summary>Day by day: {{ r.rows|length }} standup line{{ '' if r.rows|length == 1 else 's' }} <span class="field">(as said; <b>Copy rows for Excel</b> and the CSV hold one row per item)</span></summary>
     {% if r.rows %}
+    <p class="body field"><a href="{{ daily_csv_url }}" download>Download these lines as CSV</a></p>
     <div class="table-wrap"><table class="wide">
       <thead><tr><th>Date</th><th>Work item</th><th>Update</th><th>Category</th><th>ADO state at week end</th></tr></thead>
       <tbody>
@@ -219,7 +240,7 @@
   <textarea id="copy-text" class="copy-source" readonly tabindex="-1" aria-hidden="true">{{ text }}</textarea>
 </main>
 
-<footer>v{{ version }} · Built from stored standup notes, with work item states from the stored ADO snapshots; no LLM call and no email is sent from this page.</footer>
+<footer>v{{ version }} · Built from stored standup notes, with work item states from the stored ADO snapshots. The gist is written by the LLM once per week's standups and stored; no email is sent from this page.</footer>
 
 <script>
   (() => {
@@ -249,6 +270,39 @@
     });
     const print = document.querySelector("[data-print]");
     if (print) print.addEventListener("click", () => window.print());
+
+    // The gist of the week: written by the LLM on the server (one call, stored), then the page reloads to show it.
+    const gist = document.getElementById("gist");
+    if (gist) {
+      const button = gist.querySelector("[data-gist]");
+      const message = gist.querySelector(".gist-message");
+      const state = gist.dataset.state;
+      const write = async () => {
+        button.disabled = true;
+        message.textContent = "Writing the gist of the week with the LLM. This can take a minute…";
+        try {
+          const rewrite = state === "ready" ? "&rewrite=true" : "";
+          const res = await fetch(gist.dataset.url + rewrite, { method: "POST", headers: { Accept: "application/json" } });
+          const body = await res.json().catch(() => ({}));
+          const detail = typeof body.detail === "string" ? body.detail : "HTTP " + res.status;
+          if (res.status === 502 && state === "ready") {
+            message.textContent = "The LLM could not write a new gist (" + detail + "). The gist above is unchanged.";
+          } else if ((res.ok || res.status === 502) && (body.state === "ready" || body.state === "failed")) {
+            window.location.reload();
+            return;
+          } else if (res.ok) {
+            message.textContent = "New standup notes came in while the gist was written. Write it again to include them.";
+          } else {
+            message.textContent = "Could not write the gist: " + detail;
+          }
+        } catch (err) {
+          message.textContent = "Could not reach the server to write the gist: " + err.message;
+        }
+        button.disabled = false;
+      };
+      button.addEventListener("click", write);
+      if (state === "missing") write();
+    }
   })();
 </script>
 </body>

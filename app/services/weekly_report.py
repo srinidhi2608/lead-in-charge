@@ -6,16 +6,21 @@ and the action items assigned to them. Only those work items appear, and only af
 (``app/services/mentions.py``) confirmed the meeting refers to them. Work assigned to the member that they did
 not talk about is left out on purpose: this is their account of the week, not the board's.
 
-The summary is short: one line per work item (its latest standup update and its ADO state at the end of the
-week), then any blockers, unplanned work and follow-ups. An update is what the meeting itself says about the item
-(``said``, found by the mention check), or the LLM's summary when that says more than the item's title; a line that
-only repeats the title counts as a mention with no details. The day-by-day standup lines are kept for the activity
-tracker rows (CSV and "Copy rows for Excel").
+The summary is short: a sentence or two on the week, then one line per work item (the gist of the week's updates
+on it and its ADO state at the end of the week), then any blockers, unplanned work and follow-ups. Each standup
+update is what the meeting itself says about the item (``said``, found by the mention check), or the LLM's summary
+when that says more than the item's title; a line that only repeats the title counts as a mention with no details.
+
+The gist is written once by the LLM from those updates (``app/services/weekly_gist.py``) and stored in
+``weekly_gists`` with a key of the lines it was written from: :func:`write_weekly_gist` is the only function here
+that calls the LLM, and only on request. Building a report reads the stored gist and calls nothing, so the same
+database always gives the same report. Until a gist is written for the current standup lines (or when the LLM
+cannot write one), each item shows its latest standup update instead. The activity tracker rows (CSV and "Copy
+rows for Excel") are one row per item with that line; the day-by-day standup lines stay on the page and in JSON.
 
 For each mentioned item the daily ADO snapshots add context: the state at the end of the week (resolved, open,
-reassigned or off the board) and the hours logged on it. Nothing calls the LLM or the network, so the same
-database always gives the same report and any past week can be regenerated. The report is a draft for the member
-to check before it goes into a team activity tracker, and it says so in every format.
+reassigned or off the board) and the hours logged on it. The report is a draft for the member to check before it
+goes into a team activity tracker, and it says so in every format.
 """
 
 from __future__ import annotations
@@ -23,16 +28,20 @@ from __future__ import annotations
 import csv
 import io
 import re
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
 from app import db
-from app.config import AppConfig
+from app.clients.llm_client import BaseLLMClient, EmailRedactor, LLMError, create_llm_client
+from app.config import AppConfig, Secrets
 from app.services import delta_engine as de
 from app.services import mentions
+from app.services import weekly_gist as wg
 from app.services.reconciler import RosterMatcher
 from app.services.sync_service import is_excluded
 
@@ -53,7 +62,18 @@ COMPLETED_STATUSES = (RESOLVED, CLOSED)
 # Activity rows (one per line in the activity tracker), all from the member's standups.
 CAT_UPDATE, CAT_UNPLANNED, CAT_BLOCKER, CAT_FOLLOW_UP = "Work item update", "Unplanned work", "Blocker", "Follow-up"
 _CATEGORY_ORDER = {CAT_UPDATE: 0, CAT_UNPLANNED: 1, CAT_BLOCKER: 2, CAT_FOLLOW_UP: 3}
-ROW_COLUMNS = ("Date", "Day", "Member", "Work item", "Title", "Update", "Category", "ADO state at week end")
+# The activity tracker rows: one per work item (and per blocker, unplanned job and follow-up) for the week.
+WEEK_COLUMNS = ("Week of", "Member", "Work item", "Title", "Update", "Category", "ADO state at week end",
+                "Days mentioned")
+DAILY_COLUMNS = ("Date", "Day", "Member", "Work item", "Title", "Update", "Category", "ADO state at week end")
+LAYOUT_WEEK, LAYOUT_DAILY = "week", "daily"
+
+# Where the gist of a member's week stands.
+GIST_READY = "ready"  # written by the LLM for the current standup lines
+GIST_MISSING = "missing"  # not written yet, or the standups changed since
+GIST_FAILED = "failed"  # the LLM could not write one for the current standup lines
+GIST_NONE = "none"  # nothing to summarise
+SOURCE_GIST, SOURCE_STANDUP = "gist", "standup"
 
 DISCLAIMER = "Draft built automatically from standup notes and Azure DevOps: check it and correct it before using it."
 MENTIONED = "Mentioned in the standup"
@@ -177,6 +197,7 @@ class WeekData:
     meetings: list[dict[str, Any]]
     people: dict[str, dict[str, Any]]
     circleback_enabled: bool
+    gists: dict[str, dict[str, Any]] = field(default_factory=dict)  # member → stored gist of this week
 
     @property
     def dates(self) -> list[str]:
@@ -207,6 +228,7 @@ def load_week(conn: Any, cfg: AppConfig, week: Week, today: date) -> WeekData:
         week=week, today=today, baseline=baseline, snapshots=snapshots, rows=by_item,
         titles=db.latest_item_titles(conn, sorted(mentioned)), recs=recs, meetings=meetings,
         people=db.member_directory(conn), circleback_enabled=cfg.circleback.enabled,
+        gists=db.weekly_gists(conn, week.iso),
     )
 
 
@@ -393,7 +415,9 @@ def summarise_member(data: WeekData, cfg: AppConfig, email: str, *, now: datetim
     base_url = de.workitem_base_url(cfg)
     person = data.people.get(email, {})
     name = data.name(email)
-    ordered = _ordered(items.values())
+    ordered = [i.to_dict(f"{base_url}{i.work_item_id}") for i in _ordered(items.values())]
+    inputs = wg.build_input(ordered, blockers=blockers, unplanned=unplanned)
+    gist = _apply_gist(ordered, inputs, data.gists.get(email))
     return {
         "member": {"email": email, "name": name, "role": person.get("role") or "Member"},
         "week": data.week.to_dict(),
@@ -417,13 +441,65 @@ def summarise_member(data: WeekData, cfg: AppConfig, email: str, *, now: datetim
             "blockers": len(blockers),
             "follow_ups": len(follow_ups),
         },
-        "items": [i.to_dict(f"{base_url}{i.work_item_id}") for i in ordered],
+        "gist": gist,
+        "items": ordered,
         "unplanned": unplanned,
         "blockers": blockers,
         "follow_ups": follow_ups,
+        "week_rows": _week_rows(data.week, name, ordered, unplanned, blockers, follow_ups),
         "rows": _activity_rows(name, ordered, unplanned, blockers, follow_ups),
-        "notes": _notes(data, name, member_recs, has_items=bool(items)),
+        "notes": _notes(data, name, member_recs, has_items=bool(items), gist=gist),
     }
+
+
+def _apply_gist(items: Sequence[dict[str, Any]], inputs: wg.GistInput, stored: Mapping[str, Any] | None
+                ) -> dict[str, Any]:
+    """Give each item its line for the week (``line``): the stored gist when it was written from these very
+    standup lines, else the latest standup update. Returns where the gist stands, for the page and the notes."""
+    current = stored if stored and stored["input_key"] == inputs.key else None
+    written = current if current and current["status"] == "success" else None
+    gists = {str(k): str(v) for k, v in ((written or {}).get("gist", {}).get("items") or {}).items()}
+    for item in items:
+        latest = item["latest"]["summary"] if item["latest"] else ""
+        text = gists.get(str(item["work_item_id"]))
+        item["gist"] = text or None
+        item["line"] = text or latest  # the item's line for the week ("update" would hide dict.update in Jinja)
+        item["line_source"] = SOURCE_GIST if text else SOURCE_STANDUP if latest else ""
+    if inputs.empty:
+        state = GIST_NONE
+    elif current is None:
+        state = GIST_MISSING
+    else:
+        state = GIST_READY if written else GIST_FAILED
+    return {
+        "state": state,
+        "overview": (written or {}).get("gist", {}).get("overview") or "",
+        "outdated": state == GIST_MISSING and stored is not None,  # written before the latest standups
+        "error": current["error"] if current and not written else None,
+        "llm": {k: current[f"llm_{k}"] for k in ("provider", "model", "mode")} if current else None,
+        "written_at": current["created_at"] if current else None,
+        "items_written": sum(1 for i in items if i["gist"]),
+        "items_to_write": len(inputs.items),
+        "updates": sum(len(i.updates) for i in inputs.items),
+        "input_key": inputs.key,
+    }
+
+
+def _days(dates: Iterable[str]) -> str:
+    return ", ".join(date.fromisoformat(d).strftime("%a") for d in sorted(set(dates)))
+
+
+def _week_rows(week: Week, name: str, items: Sequence[Mapping[str, Any]], unplanned: Sequence[Mapping[str, Any]],
+               blockers: Sequence[Mapping[str, Any]], follow_ups: Sequence[Mapping[str, Any]]) -> list[dict]:
+    """One activity tracker row per work item (its line for the week), then per blocker, unplanned job and
+    follow-up."""
+    rows = [{"week": week.iso, "member": name, "work_item_id": i["work_item_id"], "title": i["title"],
+             "activity": i["line"] or MENTIONED, "category": CAT_UPDATE, "status": i["end_label"],
+             "days": _days(i["days"])} for i in items]
+    for category, entries in ((CAT_BLOCKER, blockers), (CAT_UNPLANNED, unplanned), (CAT_FOLLOW_UP, follow_ups)):
+        rows += [{"week": week.iso, "member": name, "work_item_id": None, "title": "", "activity": e["text"],
+                  "category": category, "status": "", "days": _days(e["dates"])} for e in entries]
+    return rows
 
 
 def _ordered(items: Iterable[_Item]) -> list[_Item]:
@@ -431,19 +507,20 @@ def _ordered(items: Iterable[_Item]) -> list[_Item]:
     return sorted(items, key=lambda i: (i.status not in COMPLETED_STATUSES, i.first_mentioned, i.work_item_id))
 
 
-def _activity_rows(name: str, items: Sequence[_Item], unplanned: Sequence[Mapping[str, Any]],
+def _activity_rows(name: str, items: Sequence[Mapping[str, Any]], unplanned: Sequence[Mapping[str, Any]],
                    blockers: Sequence[Mapping[str, Any]], follow_ups: Sequence[Mapping[str, Any]]) -> list[dict]:
+    """The day-by-day standup lines (one row per update), as the member said them."""
     rows: list[dict[str, Any]] = []
 
-    def add(day: str, item: _Item | None, activity: str, category: str) -> None:
+    def add(day: str, item: Mapping[str, Any] | None, activity: str, category: str) -> None:
         rows.append({
             "date": day, "day": date.fromisoformat(day).strftime("%a"), "member": name,
-            "work_item_id": item.work_item_id if item else None, "title": item.title if item else "",
-            "activity": activity, "category": category, "status": item.end_label if item else "",
+            "work_item_id": item["work_item_id"] if item else None, "title": item["title"] if item else "",
+            "activity": activity, "category": category, "status": item["end_label"] if item else "",
         })
 
     for item in items:
-        for update in item.updates:
+        for update in item["updates"]:
             add(update["date"], item, update["summary"] or MENTIONED, CAT_UPDATE)
     for category, entries in ((CAT_UNPLANNED, unplanned), (CAT_BLOCKER, blockers), (CAT_FOLLOW_UP, follow_ups)):
         for entry in entries:
@@ -453,7 +530,8 @@ def _activity_rows(name: str, items: Sequence[_Item], unplanned: Sequence[Mappin
     return rows
 
 
-def _notes(data: WeekData, name: str, member_recs: Sequence[Mapping[str, Any]], *, has_items: bool) -> list[str]:
+def _notes(data: WeekData, name: str, member_recs: Sequence[Mapping[str, Any]], *, has_items: bool,
+           gist: Mapping[str, Any]) -> list[str]:
     notes = []
     if not data.circleback_enabled and not member_recs:
         notes.append("Circleback is off. Weekly summaries are built from standup notes, so there is nothing to "
@@ -471,9 +549,22 @@ def _notes(data: WeekData, name: str, member_recs: Sequence[Mapping[str, Any]], 
         until = data.snapshots[-1] if data.snapshots else data.baseline
         notes.append(f"ADO states and hours are from the daily ADO sync (latest used: {until})." if until
                      else "No ADO sync is stored for this week, so ADO states are unknown.")
-    notes.append(f"Updates are {name}'s own words from the standup notes about each item. Where the notes only "
-                 "name an item, the LLM's summary of the meeting is used; where neither says more than the "
-                 "title, the update is left blank.")
+    if gist["state"] == GIST_READY:
+        llm = gist["llm"] or {}
+        notes.append(f"Each item's line is the gist of {name}'s standup updates on it this week, written by the LLM "
+                     f"({llm.get('provider')} · {llm.get('model')}) from those updates alone; ADO states are added "
+                     "from the snapshots.")
+        if gist["items_written"] < gist["items_to_write"]:
+            notes.append("The LLM's gist for some items did not match what was said, so those items show the "
+                         "latest standup update.")
+    elif gist["state"] != GIST_NONE:
+        notes.append("No gist is written for this week's standup lines yet, so each item shows its latest standup "
+                     "update." if gist["state"] == GIST_MISSING else
+                     f"The LLM could not write the gist ({gist['error']}), so each item shows its latest standup "
+                     "update.")
+    notes.append(f"Standup updates are {name}'s own words from the notes about each item. Where the notes only "
+                 "name an item, the LLM's summary of the meeting is used; where neither says more than the title, "
+                 "the item counts as mentioned with no details.")
     return notes
 
 
@@ -481,6 +572,90 @@ def build_weekly_report(conn: Any, cfg: AppConfig, member: str, week: Week, *, t
                         now: datetime | None = None) -> dict[str, Any]:
     email = resolve_member(conn, cfg, member)
     return summarise_member(load_week(conn, cfg, week, today), cfg, email, now=now)
+
+
+# =========================================================================== writing the gist (the one LLM call)
+
+_GIST_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_GIST_LOCKS_GUARD = threading.Lock()
+
+
+def _gist_lock(email: str, week: Week) -> threading.Lock:
+    """One writer per member and week in this process: a second request waits, then finds the gist written."""
+    with _GIST_LOCKS_GUARD:
+        return _GIST_LOCKS.setdefault((email, week.iso), threading.Lock())
+
+
+@dataclass
+class GistWrite:
+    report: dict[str, Any]
+    called_llm: bool = False
+    status: str = ""  # the attempt's outcome when the LLM was called: 'success' | 'failed'
+    attempts: int = 0
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        gist = self.report["gist"]
+        return {"state": gist["state"], "called_llm": self.called_llm, "status": self.status or None,
+                "attempts": self.attempts, "error": self.error or gist["error"],
+                "items_written": gist["items_written"], "items_to_write": gist["items_to_write"]}
+
+
+def write_weekly_gist(
+    cfg: AppConfig,
+    secrets: Secrets,
+    db_path: str | Path,
+    member: str,
+    week: Week,
+    *,
+    today: date,
+    rewrite: bool = False,
+    llm: BaseLLMClient | None = None,
+    now: datetime | None = None,
+) -> GistWrite:
+    """Have the LLM write the gist of a member's week, unless one is already written for the current standup lines
+    (``rewrite`` asks for a new one anyway). Reads, closes the database, calls the LLM, then saves the result in
+    one short transaction. A failed rewrite keeps the gist that was there."""
+    with db.session(db_path) as conn:
+        email = resolve_member(conn, cfg, member)
+    with _gist_lock(email, week):
+        with db.session(db_path) as conn:
+            data = load_week(conn, cfg, week, today)
+        report = summarise_member(data, cfg, email, now=now)
+        state = report["gist"]["state"]
+        if state == GIST_NONE or (state == GIST_READY and not rewrite):
+            return GistWrite(report)
+        inputs = wg.build_input(report["items"], blockers=report["blockers"], unplanned=report["unplanned"])
+        client, owned = llm, llm is None
+        described = {"provider": cfg.llm.provider, "model": cfg.llm.model, "mode": cfg.llm.mode}
+        try:
+            if client is None:
+                client = create_llm_client(cfg, secrets)  # refuses external providers unless allowed
+            described = client.describe()
+            others = sorted(e for e in data.people if e != email)
+            redactor = EmailRedactor([email, *others]) if client.redacts else None
+            outcome = wg.generate(client, inputs, redactor=redactor)
+        except LLMError as exc:  # unreachable, misconfigured or refused: nothing a retry of the prompt can fix
+            outcome = wg.GistOutcome("failed", 0, error=" ".join(str(exc).split())[:500])
+        finally:
+            if owned and client is not None:
+                client.close()
+        stamp = (now or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="seconds")
+        with db.session(db_path) as conn, db.transaction(conn):
+            stored = db.weekly_gists(conn, week.iso).get(email)
+            keep = (outcome.status == "failed" and stored is not None and stored["status"] == "success"
+                    and stored["input_key"] == inputs.key)
+            if not keep:
+                db.save_weekly_gist(conn, {
+                    "member_email": email, "week_start": week.iso, "input_key": inputs.key, "status": outcome.status,
+                    "gist": outcome.to_gist() if outcome.status == "success" else {}, "error": outcome.error or None,
+                    "attempts": outcome.attempts, "llm_provider": described.get("provider"),
+                    "llm_model": described.get("model"), "llm_mode": described.get("mode"), "created_at": stamp,
+                })
+        with db.session(db_path) as conn:
+            report = summarise_member(load_week(conn, cfg, week, today), cfg, email, now=now)
+        return GistWrite(report, called_llm=True, status=outcome.status, attempts=outcome.attempts,
+                         error=outcome.error)
 
 
 # =========================================================================== team overview
@@ -518,25 +693,30 @@ def excel_safe(value: Any) -> Any:
     return f"'{text}" if text.startswith(_FORMULA_START) else text
 
 
-def table_rows(report: Mapping[str, Any]) -> list[list[Any]]:
-    out = [list(ROW_COLUMNS)]
-    for r in report["rows"]:
-        out.append([excel_safe(v) for v in (
-            r["date"], r["day"], r["member"], f"#{r['work_item_id']}" if r["work_item_id"] else "", r["title"],
-            r["activity"], r["category"], r["status"])])
-    return out
+def table_rows(report: Mapping[str, Any], layout: str = LAYOUT_WEEK) -> list[list[Any]]:
+    """The activity tracker rows: one per item for the week (``week``), or one per standup line (``daily``)."""
+    def item(r: Mapping[str, Any]) -> str:
+        return f"#{r['work_item_id']}" if r["work_item_id"] else ""
+
+    if layout == LAYOUT_DAILY:
+        return [list(DAILY_COLUMNS)] + [[excel_safe(v) for v in (
+            r["date"], r["day"], r["member"], item(r), r["title"], r["activity"], r["category"], r["status"])]
+            for r in report["rows"]]
+    return [list(WEEK_COLUMNS)] + [[excel_safe(v) for v in (
+        r["week"], r["member"], item(r), r["title"], r["activity"], r["category"], r["status"], r["days"])]
+        for r in report["week_rows"]]
 
 
-def render_csv(report: Mapping[str, Any]) -> str:
+def render_csv(report: Mapping[str, Any], layout: str = LAYOUT_WEEK) -> str:
     """UTF-8 CSV with a byte-order mark, so Excel shows non-ASCII names correctly."""
     buffer = io.StringIO()
-    csv.writer(buffer, lineterminator="\r\n").writerows(table_rows(report))
-    return "﻿" + buffer.getvalue()
+    csv.writer(buffer, lineterminator="\r\n").writerows(table_rows(report, layout))
+    return "\ufeff" + buffer.getvalue()
 
 
-def render_tsv(report: Mapping[str, Any]) -> str:
+def render_tsv(report: Mapping[str, Any], layout: str = LAYOUT_WEEK) -> str:
     """Tab-separated rows for pasting straight into a spreadsheet."""
-    return "\n".join("\t".join(str(c) for c in row) for row in table_rows(report)) + "\n"
+    return "\n".join("\t".join(str(c) for c in row) for row in table_rows(report, layout)) + "\n"
 
 
 def _plural(n: int, word: str) -> str:
@@ -566,12 +746,16 @@ def caveats(report: Mapping[str, Any]) -> list[str]:
     if not src["standups"]:
         out.append("No standup notes were stored for this week." if src["circleback_enabled"]
                    else "Circleback is off, so there are no standup notes to summarise.")
+    gist = report["gist"]
+    if gist["state"] == GIST_MISSING and report["items"]:
+        out.append("The gist is not written yet: each item shows its latest standup update.")
+    elif gist["state"] == GIST_FAILED and report["items"]:
+        out.append("The LLM could not write the gist: each item shows its latest standup update.")
     return out
 
 
 def _item_line(item: Mapping[str, Any]) -> str:
-    latest = item["latest"]
-    said = f": {latest['summary']}" if latest and latest["summary"] else ""
+    said = f": {item['line']}" if item["line"] else ""
     return f"- #{item['work_item_id']} {item['title']} ({item['board_brief']}){said}"
 
 
@@ -580,6 +764,8 @@ def render_text(report: Mapping[str, Any]) -> str:
     m, w = report["member"], report["week"]
     lines = [f"Weekly summary: {m['name']}, week of {w['label']}", report["disclaimer"], "", glance(report)]
     lines += caveats(report)
+    if report["gist"]["overview"]:
+        lines += ["", report["gist"]["overview"]]
     for heading, items in (("Completed", [i for i in report["items"] if i["completed"]]),
                            ("In progress", [i for i in report["items"] if not i["completed"]])):
         if items:

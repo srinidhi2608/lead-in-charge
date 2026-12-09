@@ -241,6 +241,13 @@ def adds_to_title(text: str | None, title: str | None) -> bool:
                for s in _content_stems(text or ""))
 
 
+def shares_words(text: str | None, source: str | None) -> bool:
+    """Whether ``text`` uses at least one of the content words of ``source`` (a rewrite still about the same thing)."""
+    source_stems = _content_stems(source or "")
+    return any(s not in _FILLER_STEMS and any(_same_word(s, t) for t in source_stems)
+               for s in _content_stems(text or ""))
+
+
 def tidy(text: str | None) -> str:
     """One line, first letter capitalised, no trailing separator."""
     text = " ".join(str(text or "").split()).strip(" ;,")

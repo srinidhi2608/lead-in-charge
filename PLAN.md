@@ -942,6 +942,57 @@ docker build --target test -t dga-test . && docker run --rm dga-test
   inactive hidden*. Light, dark and 420px render without page overflow or console errors.
 - [ ] With the team's real board (manual): map the team's states on the Overview and check the stage drift card.
 
+## The gist of the week in weekly summaries (requested after the Overview settings)
+
+Goal: the weekly summary is used to fill in the activity tracker, and standups repeat the same words day after day.
+Each item should get one meaningful line for the week (what got done and where it stands), plus a short overview,
+instead of the latest standup line as it was said.
+
+- [x] **The LLM writes it** (`app/services/weekly_gist.py`): one call per member and week. The prompt holds only that
+  member's own standup updates (the lines the mention check kept, by item and day), their blockers and unplanned
+  work: no ADO data, names or emails (redacted for an external provider). Reply `{overview, items: [{id, gist}]}`,
+  validated with Pydantic; ids not in the prompt are dropped; a gist that only repeats the title or shares no word
+  with that item's updates is refused. One corrective retry, then whatever is valid is kept; items without a valid
+  gist show their latest standup update; nothing valid is recorded as failed.
+- [x] **Stored, so it is stable**: migration 10 adds `weekly_gists` (one row per member and week: the last attempt,
+  its LLM, and the SHA-256 of the prompt's input). A report uses a stored gist only when the key matches the current
+  standup lines, so the same standups always give the same summary, and a new standup makes it out of date. Building
+  a report still calls nothing. `write_weekly_gist()` reads, closes the database, calls the LLM, then saves in one
+  short transaction; a lock per member and week stops two tabs from calling twice; a failed rewrite keeps the gist.
+- [x] **Page**: *The week in brief* card (overview, which LLM wrote it and when, **Rewrite**); the items table shows
+  *This week* (the gist) with *standup words* marking any item the gist did not cover. Opening a summary with no gist
+  for the current standups writes one (one POST, then a reload); after a failure it shows the reason and **Try
+  again**, without retrying on its own. The day-by-day lines stay folded away with their own CSV link.
+- [x] **Tracker rows**: **Copy rows for Excel** and the CSV are now one row per item for the week (Week of, Member,
+  Work item, Title, Update = the gist, Category, ADO state at week end, Days mentioned), then blockers, unplanned
+  work and follow-ups; `rows=daily` / `--daily` keeps the old day-by-day rows. The text and the email link start
+  with the overview.
+- [x] **API / CLI**: `POST /api/reports/weekly/gist?member=&week=&rewrite=` (behind the cross-site guard; 502 when the
+  attempt failed); `weekly-report --gist` / `--rewrite-gist`. Without them the CLI only reads the stored gist.
+
+Verification:
+
+```bash
+pytest -q tests/test_weekly_gist.py tests/test_weekly_reports.py
+docker build --target test -t dga-test . && docker run --rm dga-test
+```
+
+**Verification log (weekly gist)**
+- [x] `pytest -q` gives 318 passed on Python 3.13 and 3.12.3 (13 new in `tests/test_weekly_gist.py`: the prompt
+  holds only the member's own lines and no ADO data, names or emails; the key; the gist replacing the standup words
+  in the page, text and CSV; stored with no second call; retry then item-by-item fallback; failure recorded and
+  retried only when asked; new standups making it out of date; a failed rewrite keeping the gist; email redaction
+  for an external provider; no call with nothing to summarise; the route, the cross-site guard and the CLI). Every
+  scripted LLM call checks that no SQLite write transaction is open. `ruff` (E,F,W,I,B,UP,SIM) is clean.
+- [x] The image builds; `docker run --rm dga-test` gives 315 passed and 3 skipped. The runtime image (read-only root,
+  no capabilities) migrated a schema-v9 copy to v10; `weekly-report --gist` with Ollama unreachable recorded the
+  failure (*Could not reach the ollama LLM…*) and printed the summary with the standup words and a caveat.
+- [x] In Chromium (Playwright) with a stand-in Ollama returning a fixed reply: the page opened with no gist, sent one
+  POST, reloaded with *The week in brief* and one line per item, and the copied rows held one row per item with the
+  gist. Light and dark render without console errors. The prompt sent held only Alex's three days of lines.
+- [ ] With the team's real standups and model (manual): read a few gists against the day-by-day lines; adjust the
+  prompt and bump `GIST_VERSION` if the model pads or invents.
+
 ## Open assumptions (flag if wrong)
 
 1. Roster identity is ADO `uniqueName`, lowercased, which is the email in ADO Services.

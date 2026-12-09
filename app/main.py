@@ -551,15 +551,40 @@ def create_app(
         member: str = Query(..., description="The member's email"),
         week: str | None = Query(None, description="Any day of the week (YYYY-MM-DD); default: this week"),
         format: Literal["json", "csv", "text"] = "json",  # noqa: A002 (public query parameter name)
+        rows: Literal["week", "daily"] = Query("week", description="CSV: one row per item, or per standup line"),
     ) -> Any:
-        """One member's weekly summary, built from stored snapshots and standups (no LLM call)."""
+        """One member's weekly summary, built from stored snapshots, standups and the stored gist (no LLM call)."""
         report = _weekly(_ctx(request), member, week)
         if format == "csv":
-            return Response(wr.render_csv(report), media_type="text/csv; charset=utf-8",
-                            headers={"Content-Disposition": f'attachment; filename="{wr.filename(report, "csv")}"'})
+            name = wr.filename(report, "csv" if rows == wr.LAYOUT_WEEK else "daily.csv")
+            return Response(wr.render_csv(report, rows), media_type="text/csv; charset=utf-8",
+                            headers={"Content-Disposition": f'attachment; filename="{name}"'})
         if format == "text":
             return PlainTextResponse(wr.render_text(report))
         return report
+
+    @app.post("/api/reports/weekly/gist")
+    def weekly_gist_api(
+        request: Request,
+        member: str = Query(..., description="The member's email"),
+        week: str | None = Query(None, description="Any day of the week (YYYY-MM-DD); default: this week"),
+        rewrite: bool = Query(False, description="Write a new gist even if one is written for these standups"),
+    ) -> Any:
+        """Have the LLM write the gist of a member's week from their standup updates (one call, stored)."""
+        ctx = _ctx(request)
+        cfg = ctx.config
+        today = _today(cfg)
+        try:
+            span = wr.Week.parse(week, today)
+            result = wr.write_weekly_gist(cfg, ctx.secrets, ctx.db_path, member, span, today=today, rewrite=rewrite)
+        except wr.WeekError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid week: {exc}") from exc
+        except wr.UnknownMemberError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        body = result.to_dict()
+        if result.status == "failed":
+            return JSONResponse({"detail": body["error"], **body}, status_code=502)
+        return body
 
     @app.get("/api/reports/weekly/overview")
     def weekly_overview(request: Request, weeks: int = Query(wr.OVERVIEW_WEEKS, ge=1, le=12)) -> dict[str, Any]:
@@ -581,15 +606,20 @@ def create_app(
         text = wr.render_text(report)
         mailto, mail_has_body = weekly_mailto(report, text)
         generated = datetime.fromisoformat(report["generated_at"]).astimezone(cfg.tz)
+        query = f"/api/reports/weekly?member={quote(report['member']['email'], safe='@')}&week={current.iso}"
+        gist = report["gist"]
+        written = datetime.fromisoformat(gist["written_at"]).astimezone(cfg.tz) if gist["written_at"] else None
         context = {
             "r": report, "cfg": cfg, "version": __version__, "text": text, "tsv": wr.render_tsv(report),
             "mailto": mailto, "mail_has_body": mail_has_body, "members": members, "weeks": weeks,
             "generated": generated.strftime("%Y-%m-%d %H:%M"), "day_label": wr.day_label,
             "caveats": wr.caveats, "brief": wr.brief,
+            "gist_written": written.strftime("%Y-%m-%d %H:%M") if written else None,
             "previous": current.previous().iso if any(w.start < current.start for w in weeks) else None,
             "next": current.next().iso if current.next().start <= today else None,
-            "csv_url": f"/api/reports/weekly?member={quote(report['member']['email'], safe='@')}"
-                       f"&week={current.iso}&format=csv",
+            "csv_url": f"{query}&format=csv", "daily_csv_url": f"{query}&format=csv&rows=daily",
+            "gist_url": f"/api/reports/weekly/gist?member={quote(report['member']['email'], safe='@')}"
+                        f"&week={current.iso}",
         }
         return TEMPLATES.TemplateResponse(request, "weekly_report.html", context)
 
