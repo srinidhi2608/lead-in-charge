@@ -37,6 +37,7 @@ from app.clients.llm_client import ExternalLLMNotAllowedError, LLMConfigurationE
 from app.clients.tls import default_ssl_context, extra_ca_location, find_extra_ca_files
 from app.config import AppConfig, RuntimeSettings, Secrets, configure_logging, load_config
 from app.services import dashboard
+from app.services import reconciler as rc
 from app.services import target_dates as td
 from app.services import weekly_report as wr
 from app.services.delta_engine import RUN_TYPE as DRIFT_RUN_TYPE
@@ -167,6 +168,10 @@ def create_app(
         path = db_path or runtime.db_path
         default_ssl_context()  # fail fast on an unreadable CA file in ./certs (TLSConfigError)
         version = db.init_db(path)
+        recheck = rc.recheck_stored_standups(cfg, path)  # no LLM: only the rows stored before the mention check
+        if recheck.rows_changed:
+            logger.info("Standup extractions re-checked: %d work item(s) the meetings never referred to were left "
+                        "out of %d extraction(s)", recheck.items_left_out, recheck.rows_changed)
         ctx = AppContext(config=cfg, secrets=secrets or Secrets(), db_path=path)
         ctx.scheduler = build_scheduler(cfg, ctx.secrets, path)
         app.state.ctx = ctx
@@ -504,6 +509,7 @@ def create_app(
             "r": report, "cfg": cfg, "version": __version__, "text": text, "tsv": wr.render_tsv(report),
             "mailto": mailto, "mail_has_body": mail_has_body, "members": members, "weeks": weeks,
             "generated": generated.strftime("%Y-%m-%d %H:%M"), "day_label": wr.day_label,
+            "caveats": wr.caveats, "brief": wr.brief,
             "previous": current.previous().iso if any(w.start < current.start for w in weeks) else None,
             "next": current.next().iso if current.next().start <= today else None,
             "csv_url": f"/api/reports/weekly?member={quote(report['member']['email'], safe='@')}"

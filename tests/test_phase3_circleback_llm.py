@@ -80,7 +80,8 @@ def at(day: str, hhmm: str = "10:00") -> datetime:
 
 
 def meeting(mid: str, day: str, *, name: str = "Daily Standup", attendees: list[Any] | None = None,
-            notes: str = "Standup notes", transcript: list[dict[str, Any]] | None = None,
+            notes: str = "Alex: progress on #101 and #102. Blair: progress on #201.",
+            transcript: list[dict[str, Any]] | None = None,
             updated: str | None = None, **extra: Any) -> dict[str, Any]:
     payload = {
         "id": mid,
@@ -848,7 +849,7 @@ def test_poll_uses_notes_from_the_list_and_keeps_meetings_whose_detail_is_missin
         summary = run_circleback_ingest(cfg, secrets, db_path, circleback=client, llm=ScriptedLLM(cfg), now=now)
     assert summary.status == "success" and summary.meetings_new == 2 and not detail_with_notes.called
     with db.session(db_path) as conn:
-        assert db.get_meeting(conn, "m-notes")["notes"] == "Standup notes"
+        assert db.get_meeting(conn, "m-notes")["notes"] == meeting("m-notes", MON)["notes"]
         assert db.get_meeting(conn, "m-bare")["action_items"]  # kept from the list entry
 
 

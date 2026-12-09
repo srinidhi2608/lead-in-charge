@@ -2,8 +2,13 @@
 
 The report starts from the standup extractions the reconciler stored for that member (Circleback notes, turned
 into JSON by the LLM when the meeting was ingested): the work items they talked about, unplanned work, blockers,
-and the action items assigned to them. Only those work items appear. Work assigned to the member that they did
-not mention is left out on purpose: this is their account of the week, not the board's.
+and the action items assigned to them. Only those work items appear, and only after the mention check
+(``app/services/mentions.py``) confirmed the meeting refers to them. Work assigned to the member that they did
+not talk about is left out on purpose: this is their account of the week, not the board's.
+
+The summary is short: one line per work item (its latest standup update and its ADO state at the end of the
+week), then any blockers, unplanned work and follow-ups. The day-by-day standup lines are kept for the activity
+tracker rows (CSV and "Copy rows for Excel").
 
 For each mentioned item the daily ADO snapshots add context: the state at the end of the week (resolved, open,
 reassigned or off the board) and the hours logged on it. Nothing calls the LLM or the network, so the same
@@ -47,9 +52,10 @@ CAT_UPDATE, CAT_UNPLANNED, CAT_BLOCKER, CAT_FOLLOW_UP = "Work item update", "Unp
 _CATEGORY_ORDER = {CAT_UPDATE: 0, CAT_UNPLANNED: 1, CAT_BLOCKER: 2, CAT_FOLLOW_UP: 3}
 ROW_COLUMNS = ("Date", "Day", "Member", "Work item", "Title", "Update", "Category", "ADO state at week end")
 
-DISCLAIMER = ("Generated automatically from standup notes, with work item states from Azure DevOps, without human "
-              "review. Please check it and correct anything that is missing or wrong before using it.")
+DISCLAIMER = "Draft built automatically from standup notes and Azure DevOps: check it and correct it before using it."
 MENTIONED = "Mentioned in the standup"
+BRIEF_CHARS = 140
+_SENTENCE_END = re.compile(r"(?<=[^\s.]{3}[.!?])\s+(?=[A-Z0-9])")
 
 
 class UnknownMemberError(LookupError):
@@ -111,6 +117,16 @@ class Week:
     def to_dict(self) -> dict[str, Any]:
         return {"start": self.iso, "end": self.end.isoformat(), "friday": self.friday.isoformat(),
                 "label": self.label}
+
+
+def brief(text: str, limit: int = BRIEF_CHARS) -> str:
+    """The first sentence of a standup line, cut at a word boundary to ``limit`` characters."""
+    text = " ".join(str(text or "").split())
+    text = _SENTENCE_END.split(text, maxsplit=1)[0]
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1].rsplit(" ", 1)[0].rstrip(",;:-–")
+    return f"{cut}…"
 
 
 def short_day(day: date) -> str:
@@ -238,13 +254,39 @@ class _Item:
     def first_mentioned(self) -> str:
         return min((u["date"] for u in self.updates), default="")
 
+    @property
+    def latest(self) -> dict[str, Any] | None:
+        """The most recent standup update that says something (else the most recent mention)."""
+        said = [u for u in self.updates if u["summary"]]
+        return (said or self.updates or [None])[-1]
+
+    @property
+    def board_brief(self) -> str:
+        """Where the item stood in ADO at the end of the week, in a few words, with the hours logged."""
+        if self.status == RESOLVED:
+            text = f"{self.state_start} → {self.state_end}"
+        elif self.status == CLOSED:
+            text = "closed or off the board"
+        elif self.status == REASSIGNED:
+            text = f"reassigned to {self.reassigned_to}"
+        elif self.status == NOT_ON_BOARD:
+            text = "not in ADO"
+        else:
+            text = self.state_end or ""
+        if self.hours_logged:
+            text += f", {self.hours_logged:g}h"
+        return text
+
     def to_dict(self, url: str) -> dict[str, Any]:
         return {
             "work_item_id": self.work_item_id, "title": self.title, "work_item_type": self.work_item_type,
             "url": url, "status": self.status, "status_label": STATUS_LABELS[self.status],
             "completed": self.status in COMPLETED_STATUSES, "end_label": self.end_label,
             "state_start": self.state_start, "state_end": self.state_end, "hours_logged": self.hours_logged or None,
-            "reassigned_to": self.reassigned_to, "updates": self.updates,
+            "reassigned_to": self.reassigned_to, "updates": self.updates, "board_brief": self.board_brief,
+            "latest": {"date": latest["date"], "summary": brief(latest["summary"])} if (latest := self.latest)
+            else None,
+            "days": sorted({u["date"] for u in self.updates}),
         }
 
 
@@ -480,53 +522,59 @@ def render_tsv(report: Mapping[str, Any]) -> str:
     return "\n".join("\t".join(str(c) for c in row) for row in table_rows(report)) + "\n"
 
 
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def glance(report: Mapping[str, Any]) -> str:
+    """The week in one line: items discussed, completed, hours and blockers."""
+    t = report["totals"]
+    parts = [f"{_plural(t['items_mentioned'], 'item')} discussed in {_plural(t['standups'], 'standup')}",
+             f"{t['completed']} completed"]
+    if t["hours_logged"]:
+        parts.append(f"{t['hours_logged']:g}h logged in ADO")
+    if t["blockers"]:
+        parts.append(_plural(t["blockers"], "blocker"))
+    return " · ".join(parts)
+
+
+def caveats(report: Mapping[str, Any]) -> list[str]:
+    """Only what changes how far the summary can be trusted (the full notes are on the page)."""
+    src, out = report["sources"], []
+    if src["standups_failed"]:
+        out.append(f"{_plural(src['standups_failed'], 'standup')} could not be read and "
+                   f"{'is' if src['standups_failed'] == 1 else 'are'} missing.")
+    if src["week_in_progress"]:
+        out.append("The week is still in progress.")
+    if not src["standups"]:
+        out.append("No standup notes were stored for this week." if src["circleback_enabled"]
+                   else "Circleback is off, so there are no standup notes to summarise.")
+    return out
+
+
 def _item_line(item: Mapping[str, Any]) -> str:
-    status = item["status"]
-    if status == RESOLVED:
-        board = f"{item['state_start']} → {item['state_end']} this week"
-    elif status == CLOSED:
-        board = "closed or moved off the board this week"
-    elif status == REASSIGNED:
-        board = f"{item['state_end']}, reassigned to {item['reassigned_to']}"
-    elif status == NOT_ON_BOARD:
-        board = "not in the ADO snapshots"
-    else:
-        board = item["state_end"] or ""
-    if item["hours_logged"]:
-        board += f", {item['hours_logged']:g}h logged"
-    kind = f" ({item['work_item_type']})" if item["work_item_type"] else ""
-    return f"- #{item['work_item_id']} {item['title']}{kind} [ADO: {board}]"
+    latest = item["latest"]
+    said = f": {latest['summary']}" if latest and latest["summary"] else ""
+    return f"- #{item['work_item_id']} {item['title']} ({item['board_brief']}){said}"
 
 
 def render_text(report: Mapping[str, Any]) -> str:
-    """A plain-text version for an email body or a chat message."""
-    m, w, t = report["member"], report["week"], report["totals"]
-    lines = [
-        f"Weekly summary: {m['name']} ({m['email']})",
-        f"Week of {w['label']}",
-        "",
-        report["disclaimer"],
-        "",
-        (f"At a glance: {t['items_mentioned']} work item(s) discussed in {t['standups']} standup(s), "
-         f"{t['completed']} completed this week, {t['hours_logged']:g}h logged in ADO, "
-         f"{t['unplanned']} unplanned, {t['blockers']} blocker(s)."),
-    ]
-    for heading, items in (("Completed this week", [i for i in report["items"] if i["completed"]]),
-                           ("Worked on", [i for i in report["items"] if not i["completed"]])):
-        if not items:
-            continue
-        lines += ["", heading]
-        for item in items:
-            lines.append(_item_line(item))
-            lines += [f"    {day_label(u['date'])}: {u['summary'] or MENTIONED}" for u in item["updates"]]
-    for heading, entries in (("Unplanned work", report["unplanned"]), ("Blockers raised", report["blockers"]),
-                             ("Follow-ups from standups", report["follow_ups"])):
-        if entries:
-            lines += ["", heading]
-            lines += [f"- {', '.join(day_label(d) for d in e['dates'])}: {e['text']}" for e in entries]
-    if not report["rows"]:
+    """A short plain-text summary for an email body or a chat message: one line per work item."""
+    m, w = report["member"], report["week"]
+    lines = [f"Weekly summary: {m['name']}, week of {w['label']}", report["disclaimer"], "", glance(report)]
+    lines += caveats(report)
+    for heading, items in (("Completed", [i for i in report["items"] if i["completed"]]),
+                           ("In progress", [i for i in report["items"] if not i["completed"]])):
+        if items:
+            lines += ["", heading] + [_item_line(i) for i in items]
+    extras = [(label, entries) for label, entries in (
+        ("Blockers", report["blockers"]), ("Unplanned", report["unplanned"]), ("Follow-ups", report["follow_ups"]))
+        if entries]
+    if extras:
+        lines.append("")
+        lines += [f"{label}: {'; '.join(brief(e['text']) for e in entries)}" for label, entries in extras]
+    if not report["items"] and not extras:
         lines += ["", "No standup updates were recorded for this week."]
-    lines += ["", "Notes"] + [f"- {n}" for n in report["notes"]]
     return "\n".join(lines) + "\n"
 
 

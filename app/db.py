@@ -228,6 +228,13 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "SELECT work_item_id, 'qa_signoff', target_date, source, updated_at FROM manual_target_dates",
         "DROP TABLE manual_target_dates",
     ),
+    # 8: a standup extraction keeps only the work items the meeting refers to (app/services/mentions.py). The items
+    #    the LLM listed without the meeting referring to them are recorded, with the version of the check passed;
+    #    rows stored before this check have version 0 and are checked again without the LLM.
+    (
+        "ALTER TABLE standup_reconciliations ADD COLUMN unmentioned_item_ids_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE standup_reconciliations ADD COLUMN mention_check INTEGER NOT NULL DEFAULT 0",
+    ),
 )
 
 LATEST_SCHEMA_VERSION = len(MIGRATIONS)
@@ -783,7 +790,7 @@ def get_digest(conn: sqlite3.Connection, digest_date: str | None = None) -> dict
 # --------------------------------------------------------------------------- Circleback standups (Phase 3)
 
 _MEETING_JSON_COLUMNS = ("attendees", "action_items", "transcript")
-_RECON_JSON_COLUMNS = ("matched_items", "unplanned_work", "blockers", "dropped_item_ids")
+_RECON_JSON_COLUMNS = ("matched_items", "unplanned_work", "blockers", "dropped_item_ids", "unmentioned_item_ids")
 
 
 def meeting_versions(conn: sqlite3.Connection, meeting_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
@@ -876,13 +883,16 @@ def save_reconciliation(conn: sqlite3.Connection, rec: Mapping[str, Any], *, now
     conn.execute(
         "INSERT INTO standup_reconciliations (meeting_id, member_email, meeting_date, snapshot_date, match_method, "
         "matched_items_json, unplanned_work_json, blockers_json, off_board_ratio, dropped_item_ids_json, "
-        "llm_provider, llm_model, llm_mode, attempts, status, error, meeting_sha256, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "unmentioned_item_ids_json, mention_check, llm_provider, llm_model, llm_mode, attempts, status, error, "
+        "meeting_sha256, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT (meeting_id, member_email) DO UPDATE SET meeting_date = excluded.meeting_date, "
         "snapshot_date = excluded.snapshot_date, match_method = excluded.match_method, "
         "matched_items_json = excluded.matched_items_json, unplanned_work_json = excluded.unplanned_work_json, "
         "blockers_json = excluded.blockers_json, off_board_ratio = excluded.off_board_ratio, "
-        "dropped_item_ids_json = excluded.dropped_item_ids_json, llm_provider = excluded.llm_provider, "
+        "dropped_item_ids_json = excluded.dropped_item_ids_json, "
+        "unmentioned_item_ids_json = excluded.unmentioned_item_ids_json, mention_check = excluded.mention_check, "
+        "llm_provider = excluded.llm_provider, "
         "llm_model = excluded.llm_model, llm_mode = excluded.llm_mode, attempts = excluded.attempts, "
         "status = excluded.status, error = excluded.error, meeting_sha256 = excluded.meeting_sha256, "
         "updated_at = excluded.updated_at",
@@ -893,6 +903,8 @@ def save_reconciliation(conn: sqlite3.Connection, rec: Mapping[str, Any], *, now
             json.dumps(rec.get("blockers") or []),
             rec.get("off_board_ratio"),
             json.dumps(rec.get("dropped_item_ids") or []),
+            json.dumps(rec.get("unmentioned_item_ids") or []),
+            int(rec.get("mention_check") or 0),
             rec["llm_provider"], rec["llm_model"], rec["llm_mode"], rec["attempts"], rec["status"],
             rec.get("error"), rec["meeting_sha256"], now, now,
         ),
@@ -907,12 +919,14 @@ def list_reconciliations(
     since_date: str | None = None,
     until_date: str | None = None,
     status: str | None = None,
+    mention_check_below: int | None = None,
 ) -> list[dict[str, Any]]:
     """Reconciliations joined with their meeting's name and start time, oldest first."""
     clauses, params = [], []
     for column, value, op in (
         ("r.member_email", member_email, "="), ("r.snapshot_date", snapshot_date, "="),
         ("r.meeting_date", since_date, ">="), ("r.meeting_date", until_date, "<="), ("r.status", status, "="),
+        ("r.mention_check", mention_check_below, "<"),
     ):
         if value is not None:
             clauses.append(f"{column} {op} ?")
@@ -931,6 +945,18 @@ def list_reconciliations(
             item[col] = json.loads(item.pop(f"{col}_json"))
         result.append(item)
     return result
+
+
+def update_reconciliation_mentions(
+    conn: sqlite3.Connection, rec_id: int, *, matched_items: Sequence[Mapping[str, Any]],
+    unmentioned_item_ids: Sequence[int], mention_check: int, now: str,
+) -> None:
+    """Store the outcome of the mention check for one stored extraction (no LLM involved)."""
+    conn.execute(
+        "UPDATE standup_reconciliations SET matched_items_json = ?, unmentioned_item_ids_json = ?, "
+        "mention_check = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(list(matched_items)), json.dumps(sorted(set(unmentioned_item_ids))), mention_check, now, rec_id),
+    )
 
 
 def item_progress_rows(

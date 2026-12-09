@@ -312,8 +312,25 @@ python -m app.cli ingest-circleback --file standup.json
 
 Each attendee is matched to the ADO roster (email first, then name). Only that member's own active items go into
 their prompt, and the meeting text is passed as data, not as instructions. The LLM returns matched items,
-unplanned work, blockers and an off-board ratio. These drive the `focus_deviation` and `silent_slippage` alerts and
-the **Standups** tab.
+unplanned work, blockers and an off-board ratio. These drive the `focus_deviation` and `silent_slippage` alerts,
+the **Standups** tab and the weekly summaries.
+
+#### Only items the standup talks about
+
+A model that is shown a member's item list tends to hand the whole list back as "matched", often with summaries
+like "No update". So every matched item is checked against the meeting before it is stored, in plain Python:
+
+- its summary must not say the item did not come up ("Not mentioned", "No update provided", "N/A");
+- the meeting text (notes, action items and transcript) must refer to it, by id (`#1234`, `story 1234`, or a bare
+  number of four digits or more) or by at least one **distinctive word of its title**. Common words ("the",
+  "implement", "story", "test", "user", ...) do not count, nor does a word that is in more than half of the
+  member's titles (an epic or area prefix such as "Checkout" or "Automation"). Plurals and -ing/-ed forms match,
+  and so does a shorter form of four letters or more ("auth" for "authentication").
+
+An item that fails is left out and listed on the **Standups** tab as *Left out, not talked about*. If notes
+usually describe work in words that share nothing with the ADO titles, say the id in the standup (or keep titles
+descriptive); otherwise the item is left out rather than guessed. Extractions stored by an earlier version are
+checked the same way when the app starts and before each ingest, without calling the LLM.
 
 ### LLM
 
@@ -517,19 +534,22 @@ corrects it and copies it into the tracker their people manager reads.
 1. Open **Weekly reports**, pick a member and a week (Monday to Sunday in the lead's time zone), and click
    **Open weekly summary**. On a Monday or Tuesday the previous week is selected by default. The **Team at a
    glance** grid shows the last four weeks for everyone; each cell opens that person's summary.
-2. The summary page lists:
-   - **Work items discussed in standups**: only the items the person talked about, each with the dated lines from
-     their standups. For context it adds each item's state in ADO at the end of the week (resolved this week,
-     closed or moved off the board, open, or reassigned) and the hours logged on it in ADO (the increase in
-     *Completed Work*). Work assigned to them that they did not mention is **not** listed;
-   - **Unplanned work**, **Blockers** and **Follow-ups**: from their standup extractions and the meeting's
-     action items assigned to them;
-   - **Daily activity**: one dated row per standup line, in the column order of a typical activity sheet (Date,
-     Day, Member, Work item, Title, Update, Category, ADO state at week end).
+2. The summary is short:
+   - one line for the week: items discussed, how many were completed, hours logged in ADO and blockers;
+   - **Work items they talked about**: only the items the standups refer to ([checked](#only-items-the-standup-talks-about)),
+     completed first, one row each: the **latest** update (first sentence), the days it came up, and its state in
+     ADO at the end of the week (resolved this week, closed or moved off the board, open, or reassigned) with the
+     hours logged (the increase in *Completed Work*). Work assigned to them that they did not mention is **not**
+     listed;
+   - **Also from the standups**, only when there is something: blockers, unplanned work and follow-ups (the
+     meeting's action items assigned to them);
+   - folded away: **Day by day**, one dated row per standup line in the column order of a typical activity sheet
+     (Date, Day, Member, Work item, Title, Update, Category, ADO state at week end), and **How this was built**.
 3. Share it:
-   - **Copy rows for Excel** copies the Daily activity table as tab-separated rows that paste straight into a
-     sheet; **Download CSV** gives the same rows as a file (UTF-8, opens in Excel);
-   - **Copy as text** copies a readable summary for an email or chat;
+   - **Copy rows for Excel** copies the Day by day rows as tab-separated rows that paste straight into a sheet;
+     **Download CSV** gives the same rows as a file (UTF-8, opens in Excel);
+   - **Copy as text** copies the short summary for an email or chat: one line per item, then blockers, unplanned
+     work and follow-ups;
    - **Email to …** opens *your own* mail client with the summary addressed to the person (if it is too long for a
      link, paste it from **Copy as text**). The engine itself never sends weekly summaries;
    - **Print** gives a clean page, or a PDF through the browser.
@@ -564,7 +584,7 @@ dark mode. Untrusted ADO and meeting text is always escaped.
 | Work items | The [milestone dates sheet](#milestone-dates-from-a-sheet) (download, upload); every active item with its stage, drift status and a column per milestone date (late, at risk or reached), with search, filters (state, type, assignee, stage, drift status, sign-off horizon, alerts) and sortable columns. Filters are kept in the URL. |
 | Team | The discovered roster: role, source (team or assignee), per-stage counts, idle days, alerts. |
 | Drift & changes | All alerts with filters, the evaluation context and thresholds, and every day-over-day change. |
-| Standups | Per-member reconciliation, unplanned work, blockers and LLM status per meeting (when Circleback is enabled). |
+| Standups | Per-member reconciliation, unplanned work, blockers and LLM status per meeting (when Circleback is enabled), with the items the LLM listed but the meeting never referred to (*Left out, not talked about*). |
 | Weekly reports | Pick a member and a week to open their [weekly summary](#weekly-summaries-for-the-activity-tracker) of what they reported in standups; a four-week grid of the whole team. |
 | Notifications | Current mode with the three locks, Outlook and schedule status, check-in rules, and the full audit with each message body. |
 
@@ -649,7 +669,8 @@ store.
   - one ADO snapshot per day (teams, roster and every active work item), replaced only by a re-sync on the same
     day;
   - every Circleback meeting with its notes, action items and transcript;
-  - every LLM extraction (one row per meeting and member; a forced re-run replaces that row);
+  - every LLM extraction (one row per meeting and member; a forced re-run replaces that row), with the ids of the
+    items left out because the meeting never referred to them;
   - alerts, digests and the notification audit;
   - milestone dates from the sheet (one row per work item and milestone, with the file name and time of the
     upload; each upload is also listed in `/api/sync/runs`). Dates from the earlier single-date sheet were moved
@@ -690,6 +711,7 @@ store.
 | ADO 401 or 203 | The PAT is wrong, expired, or lacks the two read scopes. |
 | No teams or roster found | `area_path` must match a team's area value exactly (or be its parent with `include_sub_areas`). |
 | Standups are fetched but not reconciled | The **Standups** tab's Meetings table explains each meeting: name filter, lookback window, no attendee matched to the roster, or no notes. |
+| A story someone did talk about is missing from their summary | The **Standups** tab shows it as *Left out, not talked about*: the notes describe it in words that share nothing with its ADO title. Mention the id in the standup, or make the title more descriptive. See [only items the standup talks about](#only-items-the-standup-talks-about). |
 | Circleback returns no meetings | The API key only lists meetings its owner recorded. Use the recorder's key, or webhook mode. |
 | Notifier returns 409 "not evaluated" | Run **Evaluate drift** (or `evaluate-drift`) after the latest sync. |
 | Check-ins are `blocked` | The ADO snapshot is older than `notifier.max_snapshot_age_days`; sync first. |

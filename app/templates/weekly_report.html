@@ -53,12 +53,9 @@
   .btn.secondary { background: var(--surface); color: var(--ink); border-color: var(--border); }
   #copy-status { color: var(--ink-2); font-size: 13px; }
 
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
-  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 13px; }
-  .kpi .label { color: var(--ink-2); font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
-  .kpi .value { font-size: 26px; font-weight: 650; line-height: 1.25; }
-  .kpi .sub { color: var(--ink-2); font-size: 12px; }
-
+  .glance { font-size: 15px; margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
+  .caveat { color: var(--ink-2); font-size: 13px; margin: 0 0 4px; }
+  .glance + .card, .caveat + .card { margin-top: 12px; }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; }
   .card > .head { padding: 13px 16px 4px; }
   .card h2 { font-size: 15px; margin: 0; font-weight: 650; }
@@ -74,14 +71,17 @@
   tbody tr:hover { background: var(--hover); }
   tbody tr:last-child td { border-bottom: 0; }
   td.date { white-space: nowrap; }
-  .updates { margin: 4px 0 0; padding: 0; list-style: none; font-size: 13px; }
-  .updates li + li { margin-top: 2px; }
-  .cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-  @media (max-width: 900px) { .cols { grid-template-columns: minmax(0, 1fr); } }
-  .cols .card { margin-bottom: 0; }
+  table.items { min-width: 720px; }
+  table.items td:first-child { width: 34%; }
+  table.items td.board { width: 20%; }
+  dl.also { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; margin: 0; padding: 6px 16px 14px; }
+  dl.also dt { font-weight: 600; }
+  dl.also dd { margin: 0; }
+  dl.also dd div + div { margin-top: 2px; }
+  details.card > summary { padding: 11px 16px; cursor: pointer; font-weight: 650; font-size: 14px; }
+  details.card[open] > summary { border-bottom: 1px solid var(--grid); }
   ul.plain { margin: 0; padding-left: 18px; }
   ul.plain li + li { margin-top: 4px; }
-  .cols + .card, .cols + section { margin-top: 16px; }
   footer { color: var(--ink-2); font-size: 12px; padding: 0 28px 24px; }
   textarea.copy-source { position: absolute; left: -9999px; width: 1px; height: 1px; }
 
@@ -89,7 +89,8 @@
     :root { color-scheme: light; --page: #ffffff; --surface: #ffffff; --ink: #000000; --ink-2: #444444; }
     header .back, .switch, .actions, footer { display: none; }
     header, main { padding-left: 0; padding-right: 0; }
-    .card, .kpi { break-inside: avoid; }
+    .card { break-inside: avoid; }
+    details.card:not([open]) { display: none; }
   }
 </style>
 </head>
@@ -136,32 +137,30 @@
     <span id="copy-status" role="status" aria-live="polite"></span>
   </div>
 
-  <section class="kpis" aria-label="This week in numbers">
-    <div class="kpi"><div class="label">Work items discussed</div><div class="value">{{ t.items_mentioned }}</div><div class="sub">Mentioned in {{ r.member.name }}'s standups</div></div>
-    <div class="kpi st-good"><div class="label">{% if t.completed %}{{ icon('good') }}{% endif %}Completed this week</div><div class="value">{{ t.completed }}</div><div class="sub">Of those, resolved or closed in ADO</div></div>
-    <div class="kpi"><div class="label">Standups</div><div class="value">{{ t.standups }}</div><div class="sub">{% if src.standups_failed %}{{ src.standups_failed }} could not be read{% elif src.circleback_enabled %}With notes extracted{% else %}Circleback is off{% endif %}</div></div>
-    <div class="kpi"><div class="label">Hours logged</div><div class="value">{{ '%g'|format(t.hours_logged) }}h</div><div class="sub">In ADO, on the items discussed</div></div>
-    <div class="kpi"><div class="label">Unplanned work</div><div class="value">{{ t.unplanned }}</div><div class="sub">Reported in standups</div></div>
-    <div class="kpi{% if t.blockers %} st-warning{% endif %}"><div class="label">{% if t.blockers %}{{ icon('warning') }}{% endif %}Blockers</div><div class="value">{{ t.blockers }}</div><div class="sub">Raised in standups</div></div>
-  </section>
+  <p class="glance" aria-label="This week">
+    <span>{{ t.items_mentioned }} item{{ '' if t.items_mentioned == 1 else 's' }} discussed in {{ t.standups }} standup{{ '' if t.standups == 1 else 's' }}</span>
+    {% if t.completed %}<span class="sev st-good">{{ icon('good') }}{{ t.completed }} completed</span>{% else %}<span>0 completed</span>{% endif %}
+    {% if t.hours_logged %}<span>{{ '%g'|format(t.hours_logged) }}h logged in ADO</span>{% endif %}
+    {% if t.blockers %}<span class="sev st-warning">{{ icon('warning') }}{{ t.blockers }} blocker{{ '' if t.blockers == 1 else 's' }}</span>{% endif %}
+  </p>
+  {% for c in caveats(r) %}<p class="caveat">{{ c }}</p>{% endfor %}
 
   <section class="card">
-    <div class="head"><h2>Work items discussed in standups</h2>
-      <p class="subtitle">Only the items {{ r.member.name }} talked about, completed first. Other work assigned to them in ADO is not listed.</p></div>
+    <div class="head"><h2>Work items {{ r.member.name }} talked about</h2>
+      <p class="subtitle">Only items the standups refer to, completed first, with the latest update. Other work assigned to them in ADO is not listed.</p></div>
     {% if r['items'] %}
-    <div class="table-wrap"><table class="wide">
-      <thead><tr><th>Work item</th><th>What they reported</th><th>ADO at week end</th><th class="num">Logged in ADO</th></tr></thead>
+    <div class="table-wrap"><table class="items">
+      <thead><tr><th>Work item</th><th>Latest update</th><th>ADO at week end</th></tr></thead>
       <tbody>
       {% for i in r['items'] %}
         <tr>
-          <td><a href="{{ i.url }}" target="_blank" rel="noopener noreferrer">#{{ i.work_item_id }}</a> {{ i.title }}{% if i.work_item_type %}<div class="field">{{ i.work_item_type }}</div>{% endif %}</td>
-          <td><ul class="updates">{% for u in i.updates %}<li><span class="muted">{{ day_label(u.date) }}:</span> {{ u.summary or 'Mentioned in the standup' }}</li>{% endfor %}</ul></td>
-          <td>{% if i.completed %}<span class="sev st-good">{{ icon('good') }}{{ i.status_label }}</span>
-                {% if i.status == 'resolved' %}<div class="field">{{ i.state_start }} → {{ i.state_end }}</div>{% endif %}
-              {% elif i.status == 'reassigned' %}{{ i.state_end }}<div class="field">Reassigned to {{ i.reassigned_to }}</div>
-              {% elif i.status == 'not_on_board' %}<span class="muted">{{ i.status_label }}</span>
-              {% else %}{{ i.state_end }}{% endif %}</td>
-          <td class="num">{% if i.hours_logged %}{{ '%g'|format(i.hours_logged) }}h{% else %}–{% endif %}</td>
+          <td><a href="{{ i.url }}" target="_blank" rel="noopener noreferrer">#{{ i.work_item_id }}</a> {{ i.title }}</td>
+          <td>{% if i.latest and i.latest.summary %}{{ i.latest.summary }}{% else %}<span class="muted">Mentioned, no details</span>{% endif %}
+            <div class="field">{% for d in i.days %}{{ day_label(d)[:3] }}{% if not loop.last %}, {% endif %}{% endfor %}</div></td>
+          <td class="board">{% if i.completed %}<span class="sev st-good">{{ icon('good') }}{{ 'Resolved' if i.status == 'resolved' else 'Closed' }}</span>
+                <div class="field">{% if i.status == 'resolved' %}{{ i.board_brief }}{% else %}Left the board this week{% if i.hours_logged %}, {{ '%g'|format(i.hours_logged) }}h{% endif %}{% endif %}</div>
+              {% elif i.status == 'not_on_board' %}<span class="muted">Not in ADO</span>
+              {% else %}{{ i.board_brief[:1]|upper }}{{ i.board_brief[1:] }}{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>
@@ -171,18 +170,20 @@
     {% endif %}
   </section>
 
-  <div class="cols">
-    <section class="card"><div class="head"><h2>Unplanned work</h2><p class="subtitle">Work mentioned in standups that is not on the board</p></div>
-      <div class="body">{% if r.unplanned %}<ul class="plain">{% for e in r.unplanned %}<li>{{ e.text }}<div class="field">{% for d in e.dates %}{{ day_label(d) }}{% if not loop.last %}, {% endif %}{% endfor %}</div></li>{% endfor %}</ul>{% else %}<span class="muted">None reported</span>{% endif %}</div></section>
-    <section class="card"><div class="head"><h2>Blockers</h2><p class="subtitle">Raised in standups</p></div>
-      <div class="body">{% if r.blockers %}<ul class="plain">{% for e in r.blockers %}<li>{{ e.text }}<div class="field">{% for d in e.dates %}{{ day_label(d) }}{% if not loop.last %}, {% endif %}{% endfor %}</div></li>{% endfor %}</ul>{% else %}<span class="muted">None raised</span>{% endif %}</div></section>
-    <section class="card"><div class="head"><h2>Follow-ups</h2><p class="subtitle">Standup action items assigned to {{ r.member.name }}</p></div>
-      <div class="body">{% if r.follow_ups %}<ul class="plain">{% for e in r.follow_ups %}<li>{{ e.text }}<div class="field">{% for d in e.dates %}{{ day_label(d) }}{% if not loop.last %}, {% endif %}{% endfor %}</div></li>{% endfor %}</ul>{% else %}<span class="muted">None</span>{% endif %}</div></section>
-  </div>
-
+  {% if r.blockers or r.unplanned or r.follow_ups %}
   <section class="card">
-    <div class="head"><h2>Daily activity</h2>
-      <p class="subtitle">One row per standup line, oldest first. This is exactly what <b>Copy rows for Excel</b> and the CSV contain.</p></div>
+    <div class="head"><h2>Also from the standups</h2></div>
+    <dl class="also">
+      {% for label, entries, role in [('Blockers', r.blockers, 'warning'), ('Unplanned work', r.unplanned, None), ('Follow-ups', r.follow_ups, None)] if entries %}
+        <dt>{% if role %}<span class="sev st-{{ role }}">{{ icon(role) }}{{ label }}</span>{% else %}{{ label }}{% endif %}</dt>
+        <dd>{% for e in entries %}<div>{{ brief(e.text) }} <span class="field">{% for d in e.dates %}{{ day_label(d)[:3] }}{% if not loop.last %}, {% endif %}{% endfor %}</span></div>{% endfor %}</dd>
+      {% endfor %}
+    </dl>
+  </section>
+  {% endif %}
+
+  <details class="card">
+    <summary>Day by day: {{ r.rows|length }} standup line{{ '' if r.rows|length == 1 else 's' }} <span class="field">(what <b>Copy rows for Excel</b> and the CSV contain)</span></summary>
     {% if r.rows %}
     <div class="table-wrap"><table class="wide">
       <thead><tr><th>Date</th><th>Work item</th><th>Update</th><th>Category</th><th>ADO state at week end</th></tr></thead>
@@ -201,10 +202,10 @@
     {% else %}
     <div class="empty">No standup updates were recorded for {{ r.member.name }} this week.</div>
     {% endif %}
-  </section>
+  </details>
 
-  <section class="card">
-    <div class="head"><h2>How this was built</h2></div>
+  <details class="card">
+    <summary>How this was built</summary>
     <div class="body">
       <ul class="plain">
         {% for n in r.notes %}<li>{{ n }}</li>{% endfor %}
@@ -212,7 +213,7 @@
         <li>Generated {{ generated }} ({{ cfg.lead.timezone }}).</li>
       </ul>
     </div>
-  </section>
+  </details>
 
   <textarea id="copy-tsv" class="copy-source" readonly tabindex="-1" aria-hidden="true">{{ tsv }}</textarea>
   <textarea id="copy-text" class="copy-source" readonly tabindex="-1" aria-hidden="true">{{ text }}</textarea>

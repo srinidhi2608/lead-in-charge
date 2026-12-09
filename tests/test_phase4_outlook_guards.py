@@ -10,7 +10,7 @@ import copy
 import json
 import re
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -494,8 +494,20 @@ def test_api_and_notifications_tab(board: Path, config_dict: dict, respx_router:
         assert secret not in everything
 
 
+class _MondayClock(datetime):
+    """``datetime`` whose ``now()`` is the test's Monday: the routes read the clock themselves."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+        return NOW.astimezone(tz) if tz else NOW
+
+
 def test_api_notify_errors(db_path: Path, board: Path, config_dict: dict, graph_api: SimpleNamespace,
-                           tmp_path: Path) -> None:
+                           tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.main
+
+    monkeypatch.setattr(nt, "datetime", _MondayClock)  # leave window and snapshot age as on Monday
+    monkeypatch.setattr(app.main, "_today", lambda cfg: date.fromisoformat(MON))
     empty = tmp_path / "empty.db"
     db.init_db(empty)
     with _app(cfg_n(config_dict), empty) as client:

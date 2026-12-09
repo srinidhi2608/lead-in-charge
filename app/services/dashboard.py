@@ -418,6 +418,7 @@ def _standup_rows(
             "unplanned": r["unplanned_work"],
             "blockers": r["blockers"],
             "dropped": r["dropped_item_ids"],
+            "unmentioned": [{"id": wid, "title": titles[snap].get(wid, "")} for wid in r["unmentioned_item_ids"]],
             "ratio": ratio,
             "ratio_pct": round(ratio * 100) if ratio is not None else None,
             "ratio_over": ratio is not None and ratio >= cfg.thresholds.focus_drift_ratio,

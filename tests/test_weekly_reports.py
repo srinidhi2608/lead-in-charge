@@ -21,6 +21,8 @@ import yaml
 
 from app import cli, db
 from app.config import AppConfig, parse_config
+from app.services import mentions
+from app.services import reconciler as rc
 from app.services import weekly_report as wr
 
 from .test_phase2_drift import ALEX, BLAIR, BOT, MON, put_snapshot, wi
@@ -42,11 +44,16 @@ def row(wid: int, *, cw: float | None = None, **kwargs: Any) -> dict[str, Any]:
 
 
 def put_standup(db_path: Path, mid: str, day: str, members: dict[str, dict[str, Any]], *,
-                action_items: list[dict[str, Any]] | None = None) -> None:
-    """Store a meeting and its per-member extractions exactly as the reconciler would."""
+                action_items: list[dict[str, Any]] | None = None, notes: str | None = None) -> None:
+    """Store a meeting and its per-member extractions exactly as the reconciler would.
+
+    By default the notes name every matched item by id, so the mention check keeps them all.
+    """
+    if notes is None:
+        notes = "\n".join(f"- #{wid}: {text}" for rec in members.values() for wid, text in rec.get("items", {}).items())
     meeting = {
         "meeting_id": mid, "name": "Daily Standup", "started_at": f"{day}T04:00:00+00:00", "meeting_date": day,
-        "source": "file", "url": None, "remote_updated_at": None, "attendees": [], "notes": "notes",
+        "source": "file", "url": None, "remote_updated_at": None, "attendees": [], "notes": notes,
         "action_items": action_items or [], "transcript": [], "content_sha256": f"sha-{mid}",
     }
     now = db.utc_now_iso()
@@ -263,30 +270,60 @@ def test_csv_and_tsv_are_safe_to_open_in_excel(week_board: Path, cfg: AppConfig)
     assert wr.filename(report, "csv") == "weekly-summary-dev.alpha-2026-12-07.csv"
 
 
-def test_text_summary_is_a_draft_for_the_member_to_check(week_board: Path, cfg: AppConfig) -> None:
+def test_text_summary_is_short_one_line_per_item(week_board: Path, cfg: AppConfig) -> None:
     text = wr.render_text(report_for(week_board, cfg))
-    assert text.startswith("Weekly summary: Alex Alpha (dev.alpha@example.com)\nWeek of 7 Dec – 11 Dec 2026\n")
-    assert wr.DISCLAIMER in text
-    for line in (
-        "At a glance: 5 work item(s) discussed in 2 standup(s), 2 completed this week, 6h logged in ADO, "
-        "1 unplanned, 1 blocker(s).",
-        "- #101 Checkout <b>retry</b> flow (Task) [ADO: Active → Resolved this week, 6h logged]",
-        "    Mon 7 Dec: Wrote the retry tests",
-        "    Tue 8 Dec: Fixed the flaky retry test",
-        "- #102 Refund API (Task) [ADO: closed or moved off the board this week]",
-        "- #105 Fraud rule (Task) [ADO: Active, reassigned to Blair Bravo]",
-        "- #999 Work item 999 [ADO: not in the ADO snapshots]",
-        "    Tue 8 Dec: Mentioned in the standup",
-        "- Mon 7 Dec, Tue 8 Dec: Helped support with a production incident",
-        "- Tue 8 Dec: Waiting for vendor API keys",
-        "- Mon 7 Dec: Share the rollout plan",
-    ):
-        assert line in text
-    sections = ["Completed this week", "Worked on", "Unplanned work", "Blockers raised", "Follow-ups from standups",
-                "Notes"]
-    assert all(f"\n{s}\n" in text for s in sections)
-    assert [text.index(f"\n{s}\n") for s in sections] == sorted(text.index(f"\n{s}\n") for s in sections)
-    assert "Old spike" not in text and "Still open" not in text
+    assert text == (
+        "Weekly summary: Alex Alpha, week of 7 Dec – 11 Dec 2026\n"
+        f"{wr.DISCLAIMER}\n"
+        "\n"
+        "5 items discussed in 2 standups · 2 completed · 6h logged in ADO · 1 blocker\n"
+        "1 standup could not be read and is missing.\n"
+        "\n"
+        "Completed\n"
+        "- #101 Checkout <b>retry</b> flow (Active → Resolved, 6h): Fixed the flaky retry test\n"
+        "- #102 Refund API (closed or off the board): Finished the refund API\n"
+        "\n"
+        "In progress\n"
+        f"- #103 {FORMULA_TITLE} (Active): Reviewed the design with QA\n"
+        "- #105 Fraud rule (reassigned to Blair Bravo): Handing the fraud rule to Blair\n"
+        "- #999 Work item 999 (not in ADO)\n"
+        "\n"
+        "Blockers: Waiting for vendor API keys\n"
+        "Unplanned: Helped support with a production incident\n"
+        "Follow-ups: Share the rollout plan\n"
+    )
+    # Only the latest update of each item; the day-by-day lines stay in the tracker rows.
+    assert "Wrote the retry tests" not in text
+    assert "Wrote the retry tests" in [r["activity"] for r in report_for(week_board, cfg)["rows"]]
+
+
+def test_long_updates_are_cut_to_one_short_sentence() -> None:
+    assert wr.brief("Wrote the retry tests. Then paired with QA on the flaky one.") == "Wrote the retry tests."
+    one = "Fixed the bug in v1.2 of the retry, e.g. the timeout"
+    assert wr.brief(one) == one  # no sentence break inside a version number or "e.g."
+    long = "Reworked " + "the retry policy and " * 10 + "the timeouts"
+    assert len(wr.brief(long)) <= wr.BRIEF_CHARS and wr.brief(long).endswith("…")
+
+
+def test_items_the_meeting_never_refers_to_are_left_out(db_path: Path, cfg: AppConfig) -> None:
+    """A model that hands back every listed item: only the ones the notes talk about reach the summary."""
+    put_snapshot(db_path, MON, [row(301, title="Payment retry for declined cards"), row(302, title="Refund report"),
+                                row(303, title="Login SSO"), row(304, title="Fraud rules engine")])
+    put_standup(db_path, "m-all", MON, {ALEX: {"items": {
+        301: "Finished the retry logic", 302: "Working on the refund report", 303: "No update provided",
+        304: "Continuing work on fraud rules"}}},
+        notes="Alex: retries are done; started the refund reports. Blair: SSO is blocked.")
+    with db.session(db_path) as conn, db.transaction(conn):
+        recheck = rc.recheck_mentions(conn, now=NOW.isoformat())
+    assert (recheck.rows, recheck.rows_changed, recheck.items_left_out) == (1, 1, 2)
+    report = report_for(db_path, cfg, today=date(2026, 12, 9))
+    assert [i["work_item_id"] for i in report["items"]] == [301, 302]
+    assert "Fraud" not in wr.render_text(report) and "SSO" not in wr.render_text(report)
+    with db.session(db_path) as conn:
+        (rec,) = db.list_reconciliations(conn)
+        assert (rec["unmentioned_item_ids"], rec["mention_check"]) == ([303, 304], mentions.MENTION_CHECK_VERSION)
+        again = rc.recheck_mentions(conn, now=NOW.isoformat())
+    assert again.rows == 0  # already checked: not read again
 
 
 # =========================================================================== HTTP, dashboard and CLI
@@ -334,6 +371,37 @@ def test_report_page_escapes_board_text_and_offers_copy_and_email(
     assert "week=2026-11-30" in html and "week=2026-12-14" in html  # previous / next week links
     assert "innerHTML" not in html
     assert "Old spike" not in html and "Payment webhook" not in html  # assigned, never mentioned
+
+
+def test_report_page_is_concise(week_board: Path, cfg: AppConfig, frozen_today: None) -> None:
+    with _app(cfg, week_board) as client:
+        html = client.get("/reports/weekly", params={"member": ALEX, "week": MON}).text
+    flat = " ".join(html.split())
+    assert 'class="kpi' not in html  # one line instead of six tiles
+    assert "<span>5 items discussed in 2 standups</span>" in flat
+    good = '<svg class="ic" aria-hidden="true"><use href="#i-good"/></svg>'
+    assert f'<span class="sev st-good">{good}2 completed</span>' in flat
+    assert '<use href="#i-warning"/></svg>1 blocker</span>' in flat and "6h logged in ADO" in flat
+    assert '<p class="caveat">1 standup could not be read and is missing.</p>' in html
+    items = html[html.index('<table class="items">'):]
+    items = items[: items.index("</table>")]
+    assert items.count("<tr>") == 1 + 5  # header + one row per item
+    assert "Fixed the flaky retry test" in items and "Wrote the retry tests" not in items  # latest update only
+    assert "Active → Resolved, 6h" in items and "Reassigned to Blair Bravo" in items and "Left the board" in items
+    assert "<h2>Also from the standups</h2>" in html and "Waiting for vendor API keys" in html
+    # The day-by-day lines and the notes are there, folded away.
+    lines = len(report_for(week_board, cfg)["rows"])
+    assert f"<details class=\"card\">\n    <summary>Day by day: {lines} standup lines" in html and lines == 10
+    assert "<details class=\"card\" open" not in html and "<summary>How this was built</summary>" in html
+
+
+def test_a_quiet_week_shows_no_empty_sections(db_path: Path, cfg: AppConfig, frozen_today: None) -> None:
+    put_snapshot(db_path, MON, [row(101, title="Checkout retry flow")])
+    put_standup(db_path, "m-1", MON, {ALEX: {"items": {101: "Wrote the retry tests"}}})
+    with _app(cfg, db_path) as client:
+        html = client.get("/reports/weekly", params={"member": ALEX, "week": MON}).text
+    assert "Also from the standups" not in html and "blocker" not in html
+    assert "<span>0 completed</span>" in " ".join(html.split())
 
 
 def test_long_summaries_leave_a_placeholder_in_the_email_link() -> None:

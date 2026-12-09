@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑ · Stage milestones ☑
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑ · Stage milestones ☑ · Standup-only, concise summaries ☑
 
 ---
 
@@ -801,6 +801,53 @@ curl -fsS "http://127.0.0.1:8080/api/work-items/latest?drift=late"
   work; no page overflow and no console errors.
 - [ ] With the team's real ADO states (manual): set `ado.milestone_states` to the team's workflow and check the
   stages on the Work items tab.
+
+---
+
+## Weekly summaries: only items talked about, and concise (requested after the stage milestones)
+
+Goal: a member's weekly summary shows only the stories they talked about in standups, and reads as a short summary
+rather than a day-by-day log. The cause of "every story shows up": the extraction prompt lists the member's
+active items, and the model handed the whole list back as matched (often with "No update" summaries).
+
+- [x] **Mention check** (`app/services/mentions.py`, plain Python): a matched item is kept only if its summary does
+  not say it did not come up, and the meeting text (notes, action items, transcript) refers to it by id or by a
+  distinctive title word (not a common or work word, not in more than half of the member's titles; plurals,
+  -ing/-ed and a shared 4-letter prefix match). The prompt also tells the model to leave out what was not talked
+  about.
+- [x] **Storage**: migration 8 adds `unmentioned_item_ids_json` and `mention_check` to `standup_reconciliations`.
+  New extractions store the left-out ids; rows from earlier versions are re-checked without the LLM at app start,
+  before each ingest and before `weekly-report`, and the standup alerts of the snapshots they belong to are
+  refreshed. The Standups tab lists them as *Left out, not talked about*.
+- [x] **Concise summary**: one line for the week instead of six tiles; one row per item with its latest update
+  (first sentence, 140 characters at most), the days it came up and its end-of-week ADO state with hours;
+  blockers, unplanned work and follow-ups only when present; the day-by-day rows (still the CSV / Copy rows content)
+  and the build notes folded into `<details>`. **Copy as text** and the email link carry the short version.
+
+Verification:
+
+```bash
+pytest -q tests/test_mentions.py tests/test_weekly_reports.py tests/test_phase3_circleback_llm.py
+docker build --target test -t dga-test . && docker run --rm dga-test
+docker compose up --build -d
+```
+
+**Verification log (mention check and concise summaries)**
+- [x] `pytest -q` gives 285 passed on Python 3.13 and 3.12.3 (21 new in `tests/test_mentions.py`, 4 new weekly
+  summary tests; Phase 3 fixtures now name the items in their notes). `ruff` (E,F,W,I,B,UP,SIM) is clean.
+  `test_api_notify_errors` read the wall clock and failed once the sample snapshot was two days old; it now pins
+  the date (unrelated to this change).
+- [x] The image builds; `docker run --rm dga-test` gives 282 passed and 3 skipped.
+- [x] End-to-end with `docker compose` on a copy of the schema-v7 database from the stage-milestones run (stored
+  extractions listing every item; one meeting's notes edited to talk about two of them): the container migrated
+  it to v8 and logged *5 work item(s) the meetings never referred to were left out of 3 extraction(s)*; Alex's
+  summary went from 5 items to the 2 the notes mention; the Standups tab listed the rest (titles escaped). A restart
+  re-checked nothing; the logs show no errors.
+- [x] In Chromium (Playwright), light and dark, and at 420px wide: the glance line (icons with labels), the item
+  table, the extras card and the folded sections render without page overflow or console errors; **Copy as text**
+  copies the short version.
+- [ ] With the team's real standups (manual): open a weekly summary and check that every listed story was talked
+  about, and that no story that was talked about is listed on the Standups tab as left out.
 
 ---
 

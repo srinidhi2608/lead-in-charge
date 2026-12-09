@@ -667,6 +667,7 @@
                   {% for m in r.matched %}<div class="rep"><a href="{{ workitem_url }}{{ m.id }}" target="_blank" rel="noopener">#{{ m.id }}</a> {{ m.title }}{% if m.summary %}<div class="field">{{ m.summary }}</div>{% endif %}</div>
                   {% else %}<span class="muted">No board items mentioned</span>{% endfor %}
                   {% if r.dropped %}<div class="note">Ignored ids not assigned to this member: {{ r.dropped|join(', ') }}</div>{% endif %}
+                  {% if r.unmentioned %}<div class="note" title="The LLM listed these, but the meeting never refers to them by id or by a word of their title">Left out, not talked about: {% for m in r.unmentioned %}#{{ m.id }}{% if m.title %} {{ m.title }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</div>{% endif %}
                 {% endif %}
               </td>
               <td class="num" data-sort="{{ r.ratio if r.ratio is not none else '' }}">

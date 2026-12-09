@@ -34,6 +34,7 @@ from app.clients.circleback_client import (
 )
 from app.clients.llm_client import BaseLLMClient, EmailRedactor, LLMUnavailableError, create_llm_client
 from app.config import AppConfig, Secrets
+from app.services import mentions
 from app.services import reconciler as rc
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,7 @@ class IngestSummary:
     members_failed: int = 0
     members_up_to_date: int = 0
     dropped_item_ids: int = 0
+    unmentioned_item_ids: int = 0  # listed by the LLM but never referred to in the meeting, so left out
     unmatched_participants: list[str] = field(default_factory=list)
     meetings_without_snapshot: list[str] = field(default_factory=list)
     meetings_without_content: list[str] = field(default_factory=list)  # no notes, action items or transcript yet
@@ -235,7 +237,11 @@ def _run(
         since_day = (today - timedelta(days=cfg.circleback.lookback_days)).isoformat()
         with db.session(db_path) as conn:
             recent = [m["meeting_id"] for m in reversed(db.list_meetings(conn, since_date=since_day))]
-        touched: set[str] = set()
+        # Extractions stored before the mention check (or under an older version of it) get it now, without the LLM.
+        with db.session(db_path) as conn, db.transaction(conn):
+            recheck = rc.recheck_mentions(conn, now=_stamp(now))
+        summary.unmentioned_item_ids += recheck.items_left_out
+        touched: set[str] = set(recheck.snapshot_dates)
         for meeting_id in dict.fromkeys([*targets, *recent]):
             _reconcile_meeting(cfg, db_path, meeting_id, session, summary, force=force, touched=touched)
 
@@ -264,9 +270,10 @@ def _run(
             circleback.close()
     logger.info(
         "Circleback ingestion (%s): %d new, %d updated, %d unchanged meeting(s); %d member(s) reconciled, "
-        "%d failed, %d up to date; %d standup alert(s)",
+        "%d failed, %d up to date; %d listed item(s) left out as never referred to; %d standup alert(s)",
         kind, summary.meetings_new, summary.meetings_updated, summary.meetings_unchanged,
-        summary.members_reconciled, summary.members_failed, summary.members_up_to_date, summary.alerts,
+        summary.members_reconciled, summary.members_failed, summary.members_up_to_date,
+        summary.unmentioned_item_ids, summary.alerts,
     )
     skipped = summary.skipped_reasons()
     if skipped:
@@ -350,6 +357,7 @@ def _reconcile_meeting(
         if item["assigned_to_email"]:
             items_by_owner[item["assigned_to_email"]].append(item)
     llm_info = session.describe()
+    text = mentions.meeting_text(meeting)
 
     for email, match in sorted(participants.members.items()):
         prior = previous.get(email)
@@ -367,6 +375,7 @@ def _reconcile_meeting(
                 outcome = rc.extract_standup(
                     session.get(), prompt, active_ids=[i["work_item_id"] for i in mine], redactor=redactor
                 )
+                rc.apply_mention_check(outcome, {i["work_item_id"]: i["title"] for i in mine}, text)
             except LLMUnavailableError as exc:
                 session.unavailable = str(exc)
                 outcome = rc.ExtractionOutcome("failed", 1, error=f"LLM unavailable: {exc}")
@@ -383,6 +392,8 @@ def _reconcile_meeting(
             "blockers": extraction.blockers if extraction else [],
             "off_board_ratio": extraction.off_board_ratio if extraction else None,
             "dropped_item_ids": outcome.dropped_item_ids,
+            "unmentioned_item_ids": outcome.unmentioned_item_ids,
+            "mention_check": mentions.MENTION_CHECK_VERSION,
             "llm_provider": llm_info["provider"],
             "llm_model": llm_info["model"],
             "llm_mode": llm_info["mode"],
@@ -397,6 +408,7 @@ def _reconcile_meeting(
         if outcome.status == "success":
             summary.members_reconciled += 1
             summary.dropped_item_ids += len(outcome.dropped_item_ids)
+            summary.unmentioned_item_ids += len(outcome.unmentioned_item_ids)
         else:
             summary.members_failed += 1
             logger.warning("Standup reconciliation failed for meeting %s, one member: %s", meeting_id, outcome.error)

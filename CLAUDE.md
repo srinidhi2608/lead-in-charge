@@ -96,6 +96,10 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
 - Never call the LLM while a SQLite write transaction is open: read what the prompt needs, close, call the LLM,
   then save each result in its own short transaction. Prompts treat meeting text as data, and only a
   member's own active items go into that member's prompt.
+- An extracted item counts as mentioned only if the meeting text refers to it (`app/services/mentions.py`:
+  its id, or a distinctive title word, and a summary that does not say "not mentioned"). Items that fail go
+  to `unmentioned_item_ids`, never to `matched_items`. Rows stored under an older `MENTION_CHECK_VERSION`
+  are re-checked without the LLM at app start and before each ingest; bump the version when the rules change.
 - The Circleback webhook (`/api/webhooks/circleback`) verifies `X-Signature` over the raw body before parsing,
   stores synchronously and reconciles in a background task. Only that path may be exposed through a tunnel.
 - Alerts for a snapshot are upserted per pipeline (`db.upsert_drift_alerts(..., alert_types=...)`). A pipeline
@@ -106,7 +110,9 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
   `SendPermit` comes only from `issue_send_permit()`, and `GraphClient.send_mail()` re-checks the three locks
   itself: never add a send path that bypasses either check. `governance_mode()` is the single source of the mode.
 - Weekly member summaries (`app/services/weekly_report.py`) list only the work items the member mentioned in
-  their own standup extractions; assigned work they did not mention never appears. ADO snapshots only add the
+  their own standup extractions; assigned work they did not mention never appears. Keep them concise: one
+  line per item (its latest update, cut by `brief()`, and its end-of-week ADO state), extras only when present,
+  and the day-by-day rows folded away (they stay the CSV/TSV content). ADO snapshots only add the
   mentioned items' end-of-week state and logged hours. They are rebuilt from stored data with no LLM call, no
   network call and no new table, so the same week always gives the same result. A summary holds only that
   member's standup lines and action items; excluded members have none.

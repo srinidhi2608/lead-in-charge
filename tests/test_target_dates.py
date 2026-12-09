@@ -286,7 +286,7 @@ def test_migration_moves_single_target_dates_to_qa_signoff(tmp_path: Path) -> No
     conn.commit()
     conn.close()
 
-    assert db.init_db(path) == db.LATEST_SCHEMA_VERSION == 7
+    assert db.init_db(path) == db.LATEST_SCHEMA_VERSION >= 7
     with db.session(path) as conn:
         assert db.manual_milestone_dates(conn) == {12: {"qa_signoff": {
             "target_date": "2026-12-18", "source": "dates.csv", "updated_at": "2026-12-07T10:00:00+00:00"}}}

@@ -29,6 +29,7 @@ from app.clients.tls import (
     probe_tls,
 )
 from app.config import AppConfig, ConfigError, RuntimeSettings, Secrets, configure_logging, load_config
+from app.services import reconciler as rc
 from app.services import target_dates as td
 from app.services import weekly_report as wr
 from app.services.delta_engine import NoSnapshotError, evaluate_drift
@@ -159,6 +160,7 @@ def ingest_circleback(cfg: AppConfig, db_path: str, *, files: list[Path] | None,
 def weekly_report(cfg: AppConfig, db_path: str, *, member: str, week: str | None, fmt: str,
                   output: Path | None) -> int:
     db.init_db(db_path)
+    rc.recheck_stored_standups(cfg, db_path)  # rows stored before the mention check get it (no LLM)
     today = _today(cfg)
     try:
         span = wr.Week.parse(week, today)
