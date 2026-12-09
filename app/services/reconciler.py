@@ -256,6 +256,7 @@ class MatchedItem(BaseModel):
 
     id: int
     summary: str = ""
+    said: str = ""  # what the meeting says about the item: set by the mention check, never taken from the LLM
 
     @field_validator("id", mode="before")
     @classmethod
@@ -264,7 +265,7 @@ class MatchedItem(BaseModel):
             raise ValueError("id must be a work item number")
         return v.strip().lstrip("#") if isinstance(v, str) else v
 
-    @field_validator("summary", mode="before")
+    @field_validator("summary", "said", mode="before")
     @classmethod
     def _summary(cls, v: Any) -> str:
         return "" if v is None else _short_text(v)
@@ -295,7 +296,8 @@ SYSTEM_PROMPT = "\n".join([
     "You extract structured facts from a software team's stand-up meeting notes.",
     "Reply with ONE JSON object and nothing else, with exactly these keys:",
     '{"matched_items": [{"id": <integer id from the member\'s work item list>, '
-    '"summary": "<what the member reported about that item>"}],',
+    '"summary": "<what the member said about that item: what they did, what is next or what blocks it, in their '
+    'words; never just the item title>"}],',
     ' "unplanned_work": ["<work the member reported that matches none of their listed work items>"],',
     ' "blockers": ["<anything the member said is blocking them>"],',
     ' "off_board_ratio": <number from 0 to 1: the share of the member\'s reported effort NOT spent on their '
@@ -413,6 +415,7 @@ def extract_standup(
         kept: dict[int, MatchedItem] = {}
         dropped: list[int] = []
         for item in extraction.matched_items:
+            item.said = ""  # only the mention check fills this in, from the meeting itself
             if item.id not in allowed:
                 dropped.append(item.id)
             elif item.id in kept:
@@ -429,15 +432,15 @@ def extract_standup(
 # =========================================================================== was the item really talked about?
 
 
-def apply_mention_check(outcome: ExtractionOutcome, titles: Mapping[int, str], text: str) -> ExtractionOutcome:
-    """Keep only the matched items the meeting refers to; record the others as ``unmentioned_item_ids``.
-
-    ``titles`` holds every active item of the member (the list in the prompt); ``text`` is
-    :func:`mentions.meeting_text` of the meeting.
+def apply_mention_check(outcome: ExtractionOutcome, titles: Mapping[int, str],
+                        meeting: mentions.MeetingText, member_name: str | None) -> ExtractionOutcome:
+    """Keep only the matched items the meeting refers to, each with what was said about it (``said``); record the
+    others as ``unmentioned_item_ids``. ``titles`` holds every active item of the member (the list in the prompt).
     """
     if outcome.extraction is None:
         return outcome
-    kept, left_out = mentions.check_mentions([m.model_dump() for m in outcome.extraction.matched_items], titles, text)
+    kept, left_out = mentions.check_mentions([m.model_dump() for m in outcome.extraction.matched_items], titles,
+                                             meeting, member_name)
     outcome.extraction.matched_items = [MatchedItem(**m) for m in kept]
     outcome.unmentioned_item_ids = left_out
     return outcome
@@ -447,10 +450,10 @@ def apply_mention_check(outcome: ExtractionOutcome, titles: Mapping[int, str], t
 class MentionRecheck:
     """The mention check applied to extractions stored before it existed (or under an older version of it)."""
 
-    rows: int = 0
-    rows_changed: int = 0
+    rows: int = 0  # extractions checked
+    rows_trimmed: int = 0  # extractions that lost items the meeting never referred to
     items_left_out: int = 0
-    snapshot_dates: set[str] = field(default_factory=set)
+    snapshot_dates: set[str] = field(default_factory=set)  # where items left, so the standup alerts change
 
 
 def _titles_by_owner(conn: sqlite3.Connection, snapshot_date: str) -> dict[str, dict[int, str]]:
@@ -470,23 +473,25 @@ def recheck_mentions(conn: sqlite3.Connection, *, now: str) -> MentionRecheck:
     result = MentionRecheck()
     texts: dict[str, mentions.MeetingText] = {}
     owners: dict[str, dict[str, dict[int, str]]] = {}
+    names = {email: person["display_name"] for email, person in db.member_directory(conn).items()}
     for rec in db.list_reconciliations(conn, mention_check_below=mentions.MENTION_CHECK_VERSION):
         result.rows += 1
         kept, left_out = list(rec["matched_items"]), []
         if rec["status"] == "success" and kept:
             if rec["meeting_id"] not in texts:
                 meeting = db.get_meeting(conn, rec["meeting_id"]) or {}
-                texts[rec["meeting_id"]] = mentions.MeetingText(mentions.meeting_text(meeting))
+                texts[rec["meeting_id"]] = mentions.MeetingText.from_meeting(meeting)
             if rec["snapshot_date"] not in owners:
                 owners[rec["snapshot_date"]] = _titles_by_owner(conn, rec["snapshot_date"])
             titles = owners[rec["snapshot_date"]].get(rec["member_email"].lower(), {})
-            kept, left_out = mentions.check_mentions(kept, titles, texts[rec["meeting_id"]])
+            kept, left_out = mentions.check_mentions(kept, titles, texts[rec["meeting_id"]],
+                                                     names.get(rec["member_email"].lower()))
         db.update_reconciliation_mentions(
             conn, rec["id"], matched_items=kept, unmentioned_item_ids=[*rec["unmentioned_item_ids"], *left_out],
             mention_check=mentions.MENTION_CHECK_VERSION, now=now,
         )
         if left_out:
-            result.rows_changed += 1
+            result.rows_trimmed += 1
             result.items_left_out += len(left_out)
             result.snapshot_dates.add(rec["snapshot_date"])
     return result

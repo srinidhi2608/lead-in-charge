@@ -7,7 +7,9 @@ and the action items assigned to them. Only those work items appear, and only af
 not talk about is left out on purpose: this is their account of the week, not the board's.
 
 The summary is short: one line per work item (its latest standup update and its ADO state at the end of the
-week), then any blockers, unplanned work and follow-ups. The day-by-day standup lines are kept for the activity
+week), then any blockers, unplanned work and follow-ups. An update is what the meeting itself says about the item
+(``said``, found by the mention check), or the LLM's summary when that says more than the item's title; a line that
+only repeats the title counts as a mention with no details. The day-by-day standup lines are kept for the activity
 tracker rows (CSV and "Copy rows for Excel").
 
 For each mentioned item the daily ADO snapshots add context: the state at the end of the week (resolved, open,
@@ -30,6 +32,7 @@ from typing import Any
 from app import db
 from app.config import AppConfig
 from app.services import delta_engine as de
+from app.services import mentions
 from app.services.reconciler import RosterMatcher
 from app.services.sync_service import is_excluded
 
@@ -55,7 +58,7 @@ ROW_COLUMNS = ("Date", "Day", "Member", "Work item", "Title", "Update", "Categor
 DISCLAIMER = "Draft built automatically from standup notes and Azure DevOps: check it and correct it before using it."
 MENTIONED = "Mentioned in the standup"
 BRIEF_CHARS = 140
-_SENTENCE_END = re.compile(r"(?<=[^\s.]{3}[.!?])\s+(?=[A-Z0-9])")
+_SENTENCE_END = re.compile(r"(?<=[^\s.]{3}[.!?])\s+(?=[A-Z0-9#])")
 
 
 class UnknownMemberError(LookupError):
@@ -120,12 +123,17 @@ class Week:
 
 
 def brief(text: str, limit: int = BRIEF_CHARS) -> str:
-    """The first sentence of a standup line, cut at a word boundary to ``limit`` characters."""
-    text = " ".join(str(text or "").split())
-    text = _SENTENCE_END.split(text, maxsplit=1)[0]
-    if len(text) <= limit:
-        return text
-    cut = text[: limit - 1].rsplit(" ", 1)[0].rstrip(",;:-–")
+    """As many whole sentences of a standup line as fit in ``limit`` characters (at least the first, cut at a word
+    boundary when it is longer)."""
+    sentences = _SENTENCE_END.split(" ".join(str(text or "").split()))
+    out = sentences[0]
+    for sentence in sentences[1:]:
+        if len(out) + 1 + len(sentence) > limit:
+            break
+        out += " " + sentence
+    if len(out) <= limit:
+        return out
+    cut = out[: limit - 1].rsplit(" ", 1)[0].rstrip(",;:-–")
     return f"{cut}…"
 
 
@@ -365,7 +373,7 @@ def summarise_member(data: WeekData, cfg: AppConfig, email: str, *, now: datetim
             if wid not in items:
                 meta = data.titles.get(wid, {})
                 items[wid] = _Item(wid, meta.get("title") or f"Work item {wid}", meta.get("work_item_type") or "")
-            summary = " ".join(str(m.get("summary") or "").split())
+            summary = mentions.update_text(m, items[wid].title)  # the meeting's words, never just the title
             seen = {(u["date"], u["summary"].casefold()) for u in items[wid].updates}
             if (rec["meeting_date"], summary.casefold()) not in seen:
                 items[wid].updates.append({"date": rec["meeting_date"], "summary": summary,
@@ -456,7 +464,9 @@ def _notes(data: WeekData, name: str, member_recs: Sequence[Mapping[str, Any]], 
         until = data.snapshots[-1] if data.snapshots else data.baseline
         notes.append(f"ADO states and hours are from the daily ADO sync (latest used: {until})." if until
                      else "No ADO sync is stored for this week, so ADO states are unknown.")
-    notes.append("Standup lines are the LLM's summary of what was said, not a transcript.")
+    notes.append(f"Updates are {name}'s own words from the standup notes about each item. Where the notes only "
+                 "name an item, the LLM's summary of the meeting is used; where neither says more than the "
+                 "title, the update is left blank.")
     return notes
 
 

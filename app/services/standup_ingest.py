@@ -357,7 +357,7 @@ def _reconcile_meeting(
         if item["assigned_to_email"]:
             items_by_owner[item["assigned_to_email"]].append(item)
     llm_info = session.describe()
-    text = mentions.meeting_text(meeting)
+    text = mentions.MeetingText.from_meeting(meeting)
 
     for email, match in sorted(participants.members.items()):
         prior = previous.get(email)
@@ -375,7 +375,7 @@ def _reconcile_meeting(
                 outcome = rc.extract_standup(
                     session.get(), prompt, active_ids=[i["work_item_id"] for i in mine], redactor=redactor
                 )
-                rc.apply_mention_check(outcome, {i["work_item_id"]: i["title"] for i in mine}, text)
+                rc.apply_mention_check(outcome, {i["work_item_id"]: i["title"] for i in mine}, text, match.display_name)
             except LLMUnavailableError as exc:
                 session.unavailable = str(exc)
                 outcome = rc.ExtractionOutcome("failed", 1, error=f"LLM unavailable: {exc}")

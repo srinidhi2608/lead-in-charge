@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑ · Stage milestones ☑ · Standup-only, concise summaries ☑
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑ · Stage milestones ☑ · Standup-only, concise summaries ☑ · Updates in the standup's own words ☑
 
 ---
 
@@ -850,6 +850,45 @@ docker compose up --build -d
   about, and that no story that was talked about is listed on the Standups tab as left out.
 
 ---
+
+## Weekly summaries: updates in the standup's own words (requested after the concise summaries)
+
+Goal: the *Latest update* for an item is what the member said about it in the standup, not the item's title. The
+cause: the model's per-item summary often repeated the title, and the summary page showed that summary.
+
+- [x] **What was said** (`app/services/mentions.py`): the meeting text is split into clauses with who they belong to
+  (a `### Name` section, a `Name:` prefix at the start of a line or sentence, the action item owner, the transcript
+  speaker). For each kept item, `said` is the best clause that refers to it (id first, then title words, then
+  earliest), followed by the next clauses of the same line until one refers to another of the member's items or
+  another person starts. When the notes attribute lines to people and the member has lines of their own, only the
+  member's clauses count, both for keeping an item and for its update. A topic prefix ("Refund export:") stays with
+  the person whose section it is in.
+- [x] **Shown update** (`mentions.update_text`): `said`, else the LLM summary when it says more than the title
+  (generic filler words ignored), else blank. Used by the weekly summary (page, text, CSV/TSV) and the Standups tab.
+- [x] **Prompt**: the model is told to summarise what the member said in their words, never the item title, and to
+  leave out items with "no update". `said` set by the model is discarded.
+- [x] **Stored rows**: `MENTION_CHECK_VERSION` is 3, so extractions stored earlier are re-checked from their stored
+  meeting at app start, before each ingest and before `weekly-report` (no LLM call, no new migration).
+
+Verification:
+
+```bash
+pytest -q tests/test_mentions.py tests/test_weekly_reports.py
+docker build --target test -t dga-test . && docker run --rm dga-test
+```
+
+**Verification log (updates in the standup's own words)**
+- [x] `pytest -q` gives 290 passed on Python 3.13 and 3.12.3 (new: the member's own line, lines stopping at another
+  item or person, topic prefixes inside a person's section, update vs title, the LLM's `said` ignored, the weekly
+  page showing the standup words). `ruff` (E,F,W,I,B,UP,SIM) is clean.
+- [x] The image builds; `docker run --rm dga-test` gives 287 passed and 3 skipped.
+- [x] A realistic week (per-person Circleback notes with topic prefixes; every stored LLM summary equal to the
+  item's title) served by the app: the start-up re-check left 6 items out of 2 extractions; Alex's summary lists
+  only #301 (*Finished the payment retry unit tests; PR #4411 is in review.*) and #302 (*Refund export: started the
+  CSV writer. Blocked on refund test data from QA.*). Before this change it listed #303 and #305 from Blair's lines
+  and showed titles as updates. The day-by-day rows show each day's own line. Light, dark and 420px views render
+  without overflow or console errors.
+- [ ] With the team's real standups (manual): check that each update is something the member said.
 
 ## Open assumptions (flag if wrong)
 

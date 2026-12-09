@@ -169,9 +169,9 @@ def create_app(
         default_ssl_context()  # fail fast on an unreadable CA file in ./certs (TLSConfigError)
         version = db.init_db(path)
         recheck = rc.recheck_stored_standups(cfg, path)  # no LLM: only the rows stored before the mention check
-        if recheck.rows_changed:
-            logger.info("Standup extractions re-checked: %d work item(s) the meetings never referred to were left "
-                        "out of %d extraction(s)", recheck.items_left_out, recheck.rows_changed)
+        if recheck.rows:
+            logger.info("Standup extractions re-checked: %d; %d work item(s) the meetings never referred to were "
+                        "left out of %d of them", recheck.rows, recheck.items_left_out, recheck.rows_trimmed)
         ctx = AppContext(config=cfg, secrets=secrets or Secrets(), db_path=path)
         ctx.scheduler = build_scheduler(cfg, ctx.secrets, path)
         app.state.ctx = ctx

@@ -297,12 +297,41 @@ def test_text_summary_is_short_one_line_per_item(week_board: Path, cfg: AppConfi
     assert "Wrote the retry tests" in [r["activity"] for r in report_for(week_board, cfg)["rows"]]
 
 
-def test_long_updates_are_cut_to_one_short_sentence() -> None:
-    assert wr.brief("Wrote the retry tests. Then paired with QA on the flaky one.") == "Wrote the retry tests."
+def test_long_updates_are_cut_to_whole_sentences() -> None:
+    two = "Wrote the retry tests. Then paired with QA on the flaky one."
+    assert wr.brief(two) == two  # both fit
+    first = "Wrote the retry tests for the checkout flow and the refund flow, with the edge cases QA listed."
+    assert wr.brief(f"{first} Then paired with QA on the flaky one, which took most of the afternoon.") == first
     one = "Fixed the bug in v1.2 of the retry, e.g. the timeout"
     assert wr.brief(one) == one  # no sentence break inside a version number or "e.g."
     long = "Reworked " + "the retry policy and " * 10 + "the timeouts"
     assert len(wr.brief(long)) <= wr.BRIEF_CHARS and wr.brief(long).endswith("…")
+
+
+def test_updates_are_the_standup_words_not_the_title(db_path: Path, cfg: AppConfig, frozen_today: None) -> None:
+    """The model's summaries only repeat the titles: the summary shows what the notes say about each item."""
+    put_snapshot(db_path, MON, [row(301, title="Payment retry for declined cards"), row(302, title="Refund report"),
+                                row(303, title="Login SSO")])
+    notes = ("### Alex Alpha\n"
+             "- Finished the payment retry logic; PR is in review.\n"
+             "- Started the refund report. Blocked on test data from QA.\n"
+             "- Login SSO\n"
+             "### Blair Bravo\n"
+             "- Tested the payment retry flow, found two bugs.")
+    put_standup(db_path, "m-1", MON, {ALEX: {"items": {
+        301: "Payment retry for declined cards", 302: "Working on the refund report", 303: "Login SSO"}}},
+        notes=notes)
+    with _app(cfg, db_path) as client:  # the app start adds what was said to the stored extraction
+        html = client.get("/reports/weekly", params={"member": ALEX, "week": MON}).text
+        text = client.get("/api/reports/weekly", params={"member": ALEX, "week": MON, "format": "text"}).text
+        standups = client.get("/").text
+    assert "- #301 Payment retry for declined cards (Active): Finished the payment retry logic; PR is in review.\n" \
+        in text
+    assert "- #302 Refund report (Active): Started the refund report. Blocked on test data from QA.\n" in text
+    assert "- #303 Login SSO (Active)\n" in text  # only the title was said: a mention with no details
+    assert "Tested the payment retry flow" not in text  # Blair's line is not Alex's update
+    assert "Mentioned, no details" in html
+    assert '<div class="field">Finished the payment retry logic; PR is in review.</div>' in standups
 
 
 def test_items_the_meeting_never_refers_to_are_left_out(db_path: Path, cfg: AppConfig) -> None:
@@ -315,7 +344,7 @@ def test_items_the_meeting_never_refers_to_are_left_out(db_path: Path, cfg: AppC
         notes="Alex: retries are done; started the refund reports. Blair: SSO is blocked.")
     with db.session(db_path) as conn, db.transaction(conn):
         recheck = rc.recheck_mentions(conn, now=NOW.isoformat())
-    assert (recheck.rows, recheck.rows_changed, recheck.items_left_out) == (1, 1, 2)
+    assert (recheck.rows, recheck.rows_trimmed, recheck.items_left_out) == (1, 1, 2)
     report = report_for(db_path, cfg, today=date(2026, 12, 9))
     assert [i["work_item_id"] for i in report["items"]] == [301, 302]
     assert "Fraud" not in wr.render_text(report) and "SSO" not in wr.render_text(report)

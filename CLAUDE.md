@@ -100,6 +100,10 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
   its id, or a distinctive title word, and a summary that does not say "not mentioned"). Items that fail go
   to `unmentioned_item_ids`, never to `matched_items`. Rows stored under an older `MENTION_CHECK_VERSION`
   are re-checked without the LLM at app start and before each ingest; bump the version when the rules change.
+- What an item's update says comes from the meeting text, not the LLM: `check_mentions` stores `said` (the
+  member's own clause about the item, plus the clauses after it until another item or person comes up; only
+  the member's lines when the notes attribute lines to people). `mentions.update_text()` shows `said`, else
+  the LLM summary only if `adds_to_title()`, else nothing. The LLM can never set `said`.
 - The Circleback webhook (`/api/webhooks/circleback`) verifies `X-Signature` over the raw body before parsing,
   stores synchronously and reconciles in a background task. Only that path may be exposed through a tunnel.
 - Alerts for a snapshot are upserted per pipeline (`db.upsert_drift_alerts(..., alert_types=...)`). A pipeline

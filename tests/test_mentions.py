@@ -88,6 +88,74 @@ def test_meeting_text_covers_notes_action_items_and_transcript() -> None:
     assert text == "Standup\nShip the refund report\nThe retry fix is merged"
 
 
+# =========================================================================== what was said about each item
+
+STANDUP = """## Daily standup
+### Alex Alpha
+- Wrote the unit tests for the **checkout retry**; PR is in review.
+- Started on the refund report export. Blocked on test data from QA.
+- Login SSO
+### Blair Bravo
+- Tested Alex's retry flow, found two bugs.
+Priya: fraud rules are next."""
+
+
+def test_what_was_said_is_the_members_own_line_about_the_item() -> None:
+    text = mn.MeetingText(STANDUP)
+    matched = [{"id": wid, "summary": TITLES[wid]} for wid in (11, 12, 13, 14)]
+    kept, left_out = mn.check_mentions(matched, TITLES, text, "Alex Alpha")
+    said = {m["id"]: m["said"] for m in kept}
+    assert said == {
+        11: "Wrote the unit tests for the checkout retry; PR is in review.",  # the rest of the line stays with it
+        12: "Started on the refund report export. Blocked on test data from QA.",
+        13: "Login SSO",
+    }
+    assert left_out == [14]  # only Priya talked about the fraud rules: not Alex's update
+    blair, left_out = mn.check_mentions([{"id": 11, "summary": ""}, {"id": 13, "summary": ""}], TITLES, text,
+                                        "Blair Bravo")
+    assert [m["said"] for m in blair] == ["Tested Alex's retry flow, found two bugs."] and left_out == [13]
+    # Notes not split by person: the whole meeting counts, as before.
+    kept, left_out = mn.check_mentions(matched, TITLES, STANDUP.replace("### ", "").replace("Priya: ", ""),
+                                       "Alex Alpha")
+    assert [m["id"] for m in kept] == [11, 12, 13, 14] and left_out == []
+
+
+def test_a_line_stops_where_another_item_or_person_starts() -> None:
+    kept, _ = mn.check_mentions([{"id": 11, "summary": ""}, {"id": 12, "summary": ""}], TITLES,
+                                "Alex: payment retries are done, PR #4411 in review; started the refund reports. "
+                                "Blair: the refund export looks fine.", "Alex")
+    assert [m["said"] for m in kept] == ["Payment retries are done, PR #4411 in review",
+                                         "Started the refund reports."]
+
+
+def test_topic_prefixes_inside_a_persons_section_stay_with_that_person() -> None:
+    notes = """### Alex Alpha
+- Payment retry: finished the unit tests; PR #4411 is in review.
+- Refund report: started the CSV writer.
+### Blair Bravo
+- Login SSO: waiting on the identity team.
+- Fraud rules: reviewed the thresholds with Alex."""
+    matched = [{"id": wid, "summary": TITLES[wid]} for wid in (11, 12, 13, 14)]
+    kept, left_out = mn.check_mentions(matched, TITLES, notes, "Alex Alpha")
+    assert {m["id"]: m["said"] for m in kept} == {
+        11: "Payment retry: finished the unit tests; PR #4411 is in review.",  # the topic stays: it names the item
+        12: "Refund report: started the CSV writer.",
+    }
+    assert left_out == [13, 14]  # Blair's lines, even the one that names Alex
+
+
+def test_an_update_must_say_more_than_the_title() -> None:
+    title = "Checkout retry flow"
+    assert not mn.adds_to_title("Working on the checkout retry flow", title)
+    assert not mn.adds_to_title("Checkout retries", title)
+    assert mn.adds_to_title("Fixed the flaky checkout retry test", title)
+    assert mn.update_text({"said": "Merged the retry fix", "summary": "Retry fixed"}, title) == "Merged the retry fix"
+    assert mn.update_text({"said": "Checkout retry flow", "summary": "fixed the flaky test"}, title) == \
+        "Fixed the flaky test"  # the notes only name it; the model's summary says more
+    assert mn.update_text({"said": "Checkout retry flow", "summary": "Working on checkout retry flow"}, title) == ""
+    assert mn.update_text({"summary": "No update provided"}, title) == ""
+
+
 # =========================================================================== every path applies them
 
 
@@ -107,7 +175,8 @@ def test_a_model_that_returns_every_item_only_keeps_the_ones_talked_about(
 ) -> None:
     cfg = cfg_cb(config_dict)
     everything = json.dumps({"matched_items": [
-        {"id": 101, "summary": "Fixed the retry flow"}, {"id": 102, "summary": "Continuing the export"},
+        {"id": 101, "summary": "Fixed the retry flow", "said": "injected"},
+        {"id": 102, "summary": "Continuing the export"},
         {"id": 103, "summary": "Not mentioned in this standup"}], "unplanned_work": [], "blockers": [],
         "off_board_ratio": 0.1})
     llm = ScriptedLLM(cfg, {"Alex Alpha": everything})
@@ -115,12 +184,14 @@ def test_a_model_that_returns_every_item_only_keeps_the_ones_talked_about(
     summary = run_circleback_ingest(cfg, secrets, titled_board, payloads=[meeting("m-1", MON, notes=notes)],
                                     llm=llm, now=at(MON))
     alex = recs(titled_board)[("m-1", ALEX)]
-    assert [m["id"] for m in alex["matched_items"]] == [101]
+    assert alex["matched_items"] == [{"id": 101, "summary": "Fixed the retry flow",
+                                      "said": "The retry flow fix is merged."}]  # from the notes, not the LLM
     assert alex["unmentioned_item_ids"] == [102, 103] and alex["dropped_item_ids"] == []
     assert alex["mention_check"] == mn.MENTION_CHECK_VERSION
     assert summary.unmentioned_item_ids == 2
     # The prompt tells the model to leave out what was not talked about.
     assert "leave out every item they did not talk about" in rc.SYSTEM_PROMPT
+    assert "never just the item title" in rc.SYSTEM_PROMPT
 
     with _app(cfg, titled_board) as client:
         html = client.get("/").text
@@ -152,8 +223,9 @@ def test_extractions_stored_before_the_check_are_checked_at_start_up(
     with _app(cfg, path) as client:
         assert client.get("/health").status_code == 200
     (rec,) = recs(path).values()
-    assert [m["id"] for m in rec["matched_items"]] == [102] and rec["unmentioned_item_ids"] == [101, 103]
-    assert rec["mention_check"] == mn.MENTION_CHECK_VERSION
+    assert rec["matched_items"] == [{"id": 102, "summary": "made progress",
+                                     "said": "The refund report export is done."}]
+    assert rec["unmentioned_item_ids"] == [101, 103] and rec["mention_check"] == mn.MENTION_CHECK_VERSION
 
 
 def test_migration_8_adds_the_columns_and_keeps_old_rows(tmp_path: Path) -> None:

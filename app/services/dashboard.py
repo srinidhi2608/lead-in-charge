@@ -17,6 +17,7 @@ from typing import Any, Literal
 from app import db
 from app.config import AppConfig
 from app.services import delta_engine as de
+from app.services import mentions
 from app.services import milestones as ms
 from app.services import reconciler as rc
 from app.services import weekly_report as wr
@@ -396,7 +397,9 @@ def _standup_rows(
         status, label = RECON_STATUS.get(r["status"], ("warning", r["status"]))
         ratio = r["off_board_ratio"]
         name = names.get(r["member_email"], r["member_email"])
-        matched = [{"id": m["id"], "title": titles[snap].get(m["id"], ""), "summary": m.get("summary", "")}
+        matched = [{"id": m["id"], "title": titles[snap].get(m["id"], ""),
+                    "summary": mentions.update_text(m, titles[snap].get(m["id"], "")),
+                    "llm_summary": m.get("summary", "")}
                    for m in r["matched_items"]]
         rows.append({
             "id": r["id"],

@@ -332,6 +332,25 @@ usually describe work in words that share nothing with the ADO titles, say the i
 descriptive); otherwise the item is left out rather than guessed. Extractions stored by an earlier version are
 checked the same way when the app starts and before each ingest, without calling the LLM.
 
+#### Where updates come from
+
+A model asked to summarise an item often just repeats its title ("Payment retry for declined cards"), which says
+nothing about the week. So the update shown for an item is taken from **what was said in the meeting**, again in
+plain Python:
+
+- the line (or sentence) that refers to the item, together with the sentences right after it until another item or
+  another person comes up. "Finished the payment retry unit tests; PR #4411 is in review." stays whole;
+- when the notes are split by person (a `### Name` heading, or a `Name:` at the start of a line or sentence) and
+  the member has lines of their own, **only the member's lines** count. Another person's line that names the item
+  ("Blair: tested Alex's retry flow") is not the member's update, and an item only someone else talked about is left
+  out of the member's extraction. Notes not split by person count as a whole, as before;
+- the line that names the item most clearly wins: by id first, then by the most title words, then the earliest;
+- a `Name:` or `#1234:` at the start is dropped for display; a topic such as "Refund export:" is kept, since it
+  names the item.
+
+When the notes only name the item (a bare title on a line), the model's summary is used instead, but only if it
+says more than the title. Otherwise the update is left blank rather than repeating the title.
+
 ### LLM
 
 The default is a local Ollama, so standup notes never leave your machine. To use an online provider, replace the
@@ -537,7 +556,9 @@ corrects it and copies it into the tracker their people manager reads.
 2. The summary is short:
    - one line for the week: items discussed, how many were completed, hours logged in ADO and blockers;
    - **Work items they talked about**: only the items the standups refer to ([checked](#only-items-the-standup-talks-about)),
-     completed first, one row each: the **latest** update (first sentence), the days it came up, and its state in
+     completed first, one row each: the **latest** update in the member's own words (see
+     [where updates come from](#where-updates-come-from); whole sentences, about 140 characters), the days it came
+     up, and its state in
      ADO at the end of the week (resolved this week, closed or moved off the board, open, or reassigned) with the
      hours logged (the increase in *Completed Work*). Work assigned to them that they did not mention is **not**
      listed;
@@ -559,7 +580,8 @@ How it is built:
 - From the standup extractions already stored in `pulse_history.db`: the LLM turned each Circleback meeting into
   JSON when it was ingested. Generating a summary makes no LLM call and no network call, so the same week always
   gives the same result, and any past week can be regenerated. The ADO state and hours come from the stored daily
-  snapshots, for the mentioned items only.
+  snapshots, for the mentioned items only. The updates are the member's own lines from the stored meeting notes
+  ([where updates come from](#where-updates-come-from)).
 - Summaries need Circleback (`circleback.enabled: true` and ingested standups). With it off they are empty.
 - "Resolved this week" means the item moved into a closing state between the last sync before Monday and the
   last sync of the week. An item that leaves the active board is shown as "closed or moved off the board".
