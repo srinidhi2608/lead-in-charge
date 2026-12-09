@@ -128,12 +128,56 @@ class RoleInferenceConfig(_StrictModel):
     )
 
 
-class MilestoneStatesConfig(_StrictModel):
-    """The ADO states that show each delivery milestone is reached (case-insensitive).
+def _one_list_per_state(model: BaseModel, names: tuple[str, ...], key: str, hint: str) -> None:
+    """Refuse an empty state name, or one state (case-insensitive) in two of ``names``."""
+    seen: dict[str, str] = {}
+    for name in names:
+        for state in getattr(model, name):
+            folded = state.strip().casefold()
+            if not folded:
+                raise ValueError(f"ado.{key}.{name} has an empty state name")
+            if folded in seen and seen[folded] != name:
+                raise ValueError(f"ado.{key}: state {state!r} is listed for both {seen[folded]} and {name}; {hint}")
+            seen[folded] = name
 
-    The milestones run in order (Dev complete, QA automation, QA sign-off), so a state listed for a later milestone
-    also counts for the earlier ones. An item whose state is in none of the lists is still in Dev. Closed states
-    never reach the engine (the sync skips ``closed_states``), so only list states an active item can be in.
+
+STAGE_NAMES = ("dev", "qa_automation", "qa_signoff", "signed_off")
+
+
+class StageStatesConfig(_StrictModel):
+    """Which ADO states put an active work item in each delivery stage (case-insensitive).
+
+    Stages run Dev, QA automation, QA sign-off, Signed off. A state in none of the lists is in Dev, so ``dev`` only
+    documents the team's Dev states. Closed states never reach the engine (the sync skips ``closed_states``). The
+    lead can change a state's stage on the dashboard; that is stored in SQLite and wins over this list.
+    """
+
+    dev: list[str] = Field(default_factory=list)
+    qa_automation: list[str] = Field(default_factory=list)
+    qa_signoff: list[str] = Field(default_factory=list)
+    signed_off: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _one_stage_per_state(self) -> StageStatesConfig:
+        _one_list_per_state(self, STAGE_NAMES, "stage_states", "list each state under one stage")
+        return self
+
+    @classmethod
+    def from_milestones(cls, states: MilestoneStatesConfig) -> StageStatesConfig:
+        """The older form: a state that shows a milestone is reached puts the item in the next stage."""
+        return cls(qa_automation=list(states.dev_complete), qa_signoff=list(states.qa_automation),
+                   signed_off=list(states.qa_signoff))
+
+
+def _default_stage_states() -> StageStatesConfig:
+    return StageStatesConfig(qa_automation=["Resolved"])
+
+
+class MilestoneStatesConfig(_StrictModel):
+    """The older form of ``ado.stage_states``: the ADO states that show each milestone is reached.
+
+    A state listed under ``dev_complete`` puts an item in QA automation, under ``qa_automation`` in QA sign-off, and
+    under ``qa_signoff`` in Signed off. Still read, so existing YAML keeps working; new YAML uses ``stage_states``.
     """
 
     dev_complete: list[str] = Field(default_factory=lambda: ["Resolved"])
@@ -142,16 +186,8 @@ class MilestoneStatesConfig(_StrictModel):
 
     @model_validator(mode="after")
     def _one_milestone_per_state(self) -> MilestoneStatesConfig:
-        seen: dict[str, str] = {}
-        for name in ("dev_complete", "qa_automation", "qa_signoff"):
-            for state in getattr(self, name):
-                folded = state.strip().casefold()
-                if not folded:
-                    raise ValueError(f"ado.milestone_states.{name} has an empty state name")
-                if folded in seen and seen[folded] != name:
-                    raise ValueError(f"ado.milestone_states: state {state!r} is listed for both {seen[folded]} "
-                                     f"and {name}; list each state once, under the last milestone it shows")
-                seen[folded] = name
+        _one_list_per_state(self, ("dev_complete", "qa_automation", "qa_signoff"), "milestone_states",
+                            "list each state once, under the last milestone it shows")
         return self
 
 
@@ -174,7 +210,8 @@ class AdoConfig(_StrictModel):
     role_inference: RoleInferenceConfig = Field(default_factory=RoleInferenceConfig)
     committed_states: list[str] = Field(default_factory=lambda: ["Active", "Committed", "In Progress", "Doing"])
     closing_states: list[str] = Field(default_factory=lambda: ["Resolved"])
-    milestone_states: MilestoneStatesConfig = Field(default_factory=MilestoneStatesConfig)
+    stage_states: StageStatesConfig = Field(default_factory=_default_stage_states)
+    milestone_states: MilestoneStatesConfig | None = None  # the older form of stage_states, still read
     api_version: str = "7.1"
     base_url: str = "https://dev.azure.com"
 
@@ -196,6 +233,15 @@ class AdoConfig(_StrictModel):
     @classmethod
     def _strip_base(cls, v: str) -> str:
         return v.rstrip("/")
+
+    @model_validator(mode="after")
+    def _stages_from_milestones(self) -> AdoConfig:
+        if self.milestone_states is not None:
+            if "stage_states" in self.model_fields_set:
+                raise ValueError("ado.stage_states and ado.milestone_states are both set: keep stage_states only "
+                                 "(milestone_states is its older form)")
+            self.stage_states = StageStatesConfig.from_milestones(self.milestone_states)
+        return self
 
 
 class AzureOpenAIConfig(_StrictModel):

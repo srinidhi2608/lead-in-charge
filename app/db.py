@@ -235,6 +235,25 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE standup_reconciliations ADD COLUMN unmentioned_item_ids_json TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE standup_reconciliations ADD COLUMN mention_check INTEGER NOT NULL DEFAULT 0",
     ),
+    # 9: two settings the lead changes on the dashboard. Members marked inactive (moved to another team, or left)
+    #    are hidden when data is read; their snapshots, alerts and standups stay stored. A state's delivery stage
+    #    set on the dashboard wins over ado.stage_states in the YAML.
+    (
+        """
+        CREATE TABLE inactive_members (
+            email     TEXT PRIMARY KEY,
+            marked_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE state_stages (
+            state_key  TEXT PRIMARY KEY,
+            state      TEXT NOT NULL,
+            stage      TEXT NOT NULL CHECK (stage IN ('dev', 'qa_automation', 'qa_signoff', 'signed_off')),
+            updated_at TEXT NOT NULL
+        )
+        """,
+    ),
 )
 
 LATEST_SCHEMA_VERSION = len(MIGRATIONS)
@@ -640,6 +659,48 @@ def member_directory(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     return people
 
 
+# =========================================================================== dashboard settings (migration 9)
+
+
+def inactive_members(conn: sqlite3.Connection) -> dict[str, str]:
+    """Members the lead marked inactive: ``email (lower case) → when``."""
+    return {r["email"]: r["marked_at"] for r in conn.execute("SELECT email, marked_at FROM inactive_members")}
+
+
+def set_members_active(conn: sqlite3.Connection, changes: Mapping[str, bool], *, now: str) -> None:
+    """Mark members active (``True``) or inactive (``False``). Run inside a transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("set_members_active() must run inside db.transaction()")
+    for email, active in sorted(changes.items()):
+        key = email.strip().lower()
+        if active:
+            conn.execute("DELETE FROM inactive_members WHERE email = ?", (key,))
+        else:  # keep the first date it was marked
+            conn.execute("INSERT OR IGNORE INTO inactive_members (email, marked_at) VALUES (?, ?)", (key, now))
+
+
+def state_stages(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
+    """Stages set on the dashboard: ``state (case-folded) → {state, stage, updated_at}``."""
+    rows = conn.execute("SELECT state_key, state, stage, updated_at FROM state_stages ORDER BY state_key")
+    return {r["state_key"]: {"state": r["state"], "stage": r["stage"], "updated_at": r["updated_at"]} for r in rows}
+
+
+def save_state_stages(
+    conn: sqlite3.Connection, *, set_stages: Mapping[str, str], clear: Iterable[str], now: str
+) -> None:
+    """Set the stage of some ADO states (``state → stage``) and remove others (by state). Run inside a transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("save_state_stages() must run inside db.transaction()")
+    conn.executemany(
+        "INSERT INTO state_stages (state_key, state, stage, updated_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (state_key) DO UPDATE SET state = excluded.state, stage = excluded.stage, "
+        "updated_at = excluded.updated_at",
+        [(state.strip().casefold(), state.strip(), stage, now) for state, stage in sorted(set_stages.items())],
+    )
+    conn.executemany("DELETE FROM state_stages WHERE state_key = ?",
+                     [(state.strip().casefold(),) for state in sorted(clear)])
+
+
 def first_data_date(conn: sqlite3.Connection) -> str | None:
     """The earliest day with a successful ADO snapshot or a stored meeting."""
     row = conn.execute(
@@ -742,8 +803,10 @@ def upsert_drift_alerts(
 
 
 def list_drift_alerts(conn: sqlite3.Connection, snapshot_date: str) -> list[dict[str, Any]]:
+    """A snapshot's stored alerts, without those of members marked inactive (the rows themselves stay)."""
     rows = conn.execute(
-        "SELECT * FROM drift_alerts WHERE snapshot_date = ? ORDER BY "
+        "SELECT * FROM drift_alerts WHERE snapshot_date = ? "
+        "AND lower(member_email) NOT IN (SELECT email FROM inactive_members) ORDER BY "
         "CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, alert_type, member_email, work_item_id",
         (snapshot_date,),
     )

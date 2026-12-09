@@ -112,7 +112,7 @@
   <div class="meta">{{ r.member.email }} · {{ r.member.role }} · Week of {{ r.week.label }}{% if src.week_in_progress %} (in progress){% endif %}</div>
   <form class="switch" method="get" action="/reports/weekly" aria-label="Choose another summary">
     <select name="member" aria-label="Member">
-      {% for m in members %}<option value="{{ m.email }}"{% if m.email == r.member.email %} selected{% endif %}>{{ m.name }}{% if not m.current %} (earlier member){% endif %}</option>{% endfor %}
+      {% for m in members %}<option value="{{ m.email }}"{% if m.email == r.member.email %} selected{% endif %}>{{ m.name }}{% if not m.active %} (inactive){% elif not m.current %} (earlier member){% endif %}</option>{% endfor %}
     </select>
     <select name="week" aria-label="Week">
       {% for w in weeks %}<option value="{{ w.iso }}"{% if w.iso == r.week.start %} selected{% endif %}>Week of {{ w.label }}</option>{% endfor %}

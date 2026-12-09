@@ -53,8 +53,9 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
 2. **There is no static roster.** Never write developer or tester names or emails
    into code, YAML, templates or docs. The roster is the members of the ADO teams
    whose team field values match `ado.area_path`, plus the assignees of active
-   work items under that path, minus `ado.exclude_emails`. Never call Sprint
-   Capacity APIs. The PAT needs only `Work Items (Read)` and
+   work items under that path, minus `ado.exclude_emails`. Members the lead marks
+   inactive on the Overview are hidden when data is read (they stay stored). Never
+   call Sprint Capacity APIs. The PAT needs only `Work Items (Read)` and
    `Project and Team (Read)`, so the code never calls an ADO write endpoint.
 3. **The LLM provider is chosen only through `llm.*` in the YAML.** A provider
    other than `ollama` is refused both when the config loads (`app/config.py`)
@@ -128,9 +129,16 @@ Setup: `cp .env.example .env` and fill in secrets; edit `config/lead-config.yaml
   `dev_complete_date` / `qa_automation_date`. ADO snapshots are never edited and nothing is written to ADO. An
   upload is validated whole before anything is saved; an empty cell (or, for QA sign-off, ADO's own date) removes a
   sheet date, and only the ID column and the milestone columns present in the file are read.
-- An item's stage comes only from its ADO state through `ado.milestone_states` (`app/services/milestones.py`);
-  never infer it from dates or standups. Deadline risk checks only the milestones the item has not reached, one
+- An item's stage comes only from its ADO state through `ms.StageMap` (`app/services/milestones.py`): YAML
+  `ado.stage_states` (stage terms; the older `milestone_states` is converted), with the stage the lead picked per
+  state on the dashboard (table `state_stages`) on top. Load it with `ms.load_stage_map(conn, cfg)`; never infer a
+  stage from dates or standups. Deadline risk checks only the milestones the item has not reached, one
   alert per item, and its summary names the stage (`delta_engine.milestone_alert`).
+- Members marked inactive (table `inactive_members`, set only from the Overview through
+  `app/services/team_settings.py`) are hidden when data is read, never deleted: `analyze_snapshot` drops their
+  items and roster rows, `db.list_drift_alerts` leaves out their alerts (so the notifier never reaches them), and
+  the Standups tab, weekly-report pickers and the sheet export skip them. Any new reader of items, alerts or
+  standups must do the same. Saving either Overview setting evaluates drift for the latest snapshot again.
 - The scheduler is built only when `schedule.enabled`, started and stopped in the app lifespan, and runs the same
   service functions as the CLI and the routes. A `null` cron leaves that job out.
 - The dashboard is published on `127.0.0.1` only by default, because it shows

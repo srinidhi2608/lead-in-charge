@@ -21,6 +21,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, ConfigDict, Field
 
 from app import __version__, db
 from app.clients.ado_client import AdoConfigurationError, AdoError
@@ -39,6 +40,7 @@ from app.config import AppConfig, RuntimeSettings, Secrets, configure_logging, l
 from app.services import dashboard
 from app.services import reconciler as rc
 from app.services import target_dates as td
+from app.services import team_settings as ts
 from app.services import weekly_report as wr
 from app.services.delta_engine import RUN_TYPE as DRIFT_RUN_TYPE
 from app.services.delta_engine import NoSnapshotError, evaluate_drift, workitem_base_url
@@ -120,6 +122,32 @@ def llm_status(cfg: AppConfig) -> dict[str, Any]:
         "allow_external_api": cfg.llm.allow_external_api,
         "redact_emails": cfg.llm.redact_emails,
     }
+
+
+class MemberStatusChange(BaseModel):
+    """``{"changes": {"email": true | false}}``: true marks the member active, false inactive."""
+
+    model_config = ConfigDict(extra="forbid")
+    changes: dict[str, bool] = Field(min_length=1, max_length=500)
+
+
+class StageChange(BaseModel):
+    """``{"stages": {"ADO state": "dev" | "qa_automation" | "qa_signoff" | "signed_off"}}``."""
+
+    model_config = ConfigDict(extra="forbid")
+    stages: dict[str, str] = Field(min_length=1, max_length=500)
+
+
+def refresh_drift(ctx: AppContext, what: str) -> dict[str, Any]:
+    """Evaluate the latest snapshot again after a settings change, so stored alerts and the digest follow it."""
+    try:
+        drift = evaluate_drift(ctx.config, ctx.db_path)
+    except NoSnapshotError:
+        return {"drift": None}
+    except Exception as exc:  # the change is saved either way; say why the alerts were not refreshed
+        logger.exception("Drift evaluation after a %s change failed", what)
+        return {"drift_error": f"Saved, but drift evaluation failed: {exc}"}
+    return {"drift": {"snapshot_date": drift.snapshot_date, "alerts": drift.alert_count}}
 
 
 MAILTO_LIMIT = 1900  # keep mailto: links short enough for every mail client
@@ -245,6 +273,9 @@ def create_app(
             snapshot_date = db.latest_snapshot_date(conn)
             members = db.list_roster(conn, snapshot_date) if snapshot_date else []
             teams = db.list_teams(conn, snapshot_date) if snapshot_date else []
+            inactive = db.inactive_members(conn)
+        for m in members:  # the roster as ADO gives it; the dashboard hides the inactive ones
+            m["active"] = m["email"].lower() not in inactive
         return {"snapshot_date": snapshot_date, "teams": teams, "members": members}
 
     @app.get("/api/work-items/latest")
@@ -342,6 +373,50 @@ def create_app(
         except NoSnapshotError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return summary.to_dict()
+
+    @app.get("/api/settings/members")
+    def members_settings(request: Request) -> dict[str, Any]:
+        """Who is active: the ADO roster and earlier members, with the inactive ones the lead marked."""
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            return ts.members_view(conn, ctx.config)
+
+    @app.post("/api/settings/members")
+    def members_settings_save(request: Request, body: MemberStatusChange) -> dict[str, Any]:
+        """Mark members active or inactive (stored in SQLite only), then evaluate drift again."""
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            try:
+                result = ts.save_members(conn, ctx.config, body.changes, now=db.utc_now_iso())
+            except ts.SettingsError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("Members marked inactive: %d; active again: %d; inactive now: %d",
+                    len(result["deactivated"]), len(result["activated"]), result["inactive"])
+        if result["activated"] or result["deactivated"]:
+            result.update(refresh_drift(ctx, "member"))
+        return result
+
+    @app.get("/api/settings/stages")
+    def stages_settings(request: Request) -> dict[str, Any]:
+        """Each ADO state's delivery stage and whether it comes from the YAML or the dashboard."""
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            return ts.stages_view(conn, ctx.config)
+
+    @app.post("/api/settings/stages")
+    def stages_settings_save(request: Request, body: StageChange) -> dict[str, Any]:
+        """Set the stage of ADO states (stored in SQLite only; the YAML is not changed), then evaluate drift again."""
+        ctx = _ctx(request)
+        with db.session(ctx.db_path) as conn:
+            try:
+                result = ts.save_stages(conn, ctx.config, body.stages, now=db.utc_now_iso())
+            except ts.SettingsError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("Stages set on the dashboard: %d; back to the YAML: %d",
+                    len(result["set"]), len(result["back_to_yaml"]))
+        if result["changed"]:
+            result.update(refresh_drift(ctx, "stage"))
+        return result
 
     @app.get("/api/drift/alerts/latest")
     def drift_alerts_latest(request: Request) -> dict[str, Any]:
@@ -499,7 +574,8 @@ def create_app(
         report = _weekly(ctx, member, week)
         today = _today(cfg)
         with db.session(ctx.db_path) as conn:
-            members = wr.list_members(conn, cfg)
+            members = [m for m in wr.list_members(conn, cfg, include_inactive=True)
+                       if m["active"] or m["email"] == report["member"]["email"]]
             weeks = wr.available_weeks(conn, today)
         current = wr.Week(date.fromisoformat(report["week"]["start"]))
         text = wr.render_text(report)
@@ -536,6 +612,7 @@ def create_app(
             notices = dashboard.notifications_view(conn, cfg, governance_status(ctx))
             reports = dashboard.weekly_reports_view(conn, cfg, today=today)
             sheet_runs = db.recent_runs(conn, run_type=td.RUN_TYPE, limit=1)
+            settings = {"members": ts.members_view(conn, cfg), "stages": ts.stages_view(conn, cfg)}
         sheet = {**(view["sheet"] if view else {}), "last_import": sheet_runs[0] if sheet_runs else None}
         context = {
             "version": __version__,
@@ -553,6 +630,7 @@ def create_app(
             "notices": notices,
             "reports": reports,
             "sheet": sheet,
+            "settings": settings,
         }
         return TEMPLATES.TemplateResponse(request, "dashboard.html", context)
 

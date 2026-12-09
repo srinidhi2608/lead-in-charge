@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from app import db
-from app.config import AppConfig, ConfigError, MilestoneStatesConfig, Secrets, parse_config
+from app.config import AppConfig, ConfigError, MilestoneStatesConfig, Secrets, StageStatesConfig, parse_config
 from app.services import delta_engine as de
 from app.services import milestones as ms
 from app.services.notifier import run_notifier
@@ -62,7 +62,8 @@ def board(db_path: Path) -> Path:
 
 
 def test_states_map_to_milestones_and_later_ones_imply_earlier_ones() -> None:
-    states = MilestoneStatesConfig(**STATES)
+    # The older milestone form still reads: a state that shows a milestone puts the item in the next stage.
+    states = ms.StageMap.build(StageStatesConfig.from_milestones(MilestoneStatesConfig(**STATES)))
     assert [ms.milestones_reached(s, states) for s in ("New", "Active", " resolved ", "READY FOR QA",
                                                        "Automation Done", "Signed Off")] == [0, 0, 1, 1, 2, 3]
     assert [ms.item_stage(s, states) for s in ("Active", "Resolved", "Automation Done", "Signed Off")] == [

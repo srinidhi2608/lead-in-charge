@@ -3,19 +3,22 @@
 The lead plans a date for each milestone in the target dates sheet (``app/services/target_dates.py``). QA sign-off
 is the delivery date: without a sheet date it falls back to ADO's own target date (``ado.target_date_fields``).
 
-Which milestones an item has reached comes only from its ADO state, through ``ado.milestone_states``. The item's
-stage is the first milestone it has not reached: an item in Dev is working towards Dev complete, an item in QA
+An item's stage comes only from its ADO state, through the :class:`StageMap`: ``ado.stage_states`` in the YAML, with
+the stage the lead picked for a state on the dashboard (table ``state_stages``) on top. A state in neither is in Dev.
+The stage says which milestones the item has reached: an item in Dev is working towards Dev complete, an item in QA
 automation has reached Dev complete, and so on. The drift engine checks the dates of the milestones still ahead
 (``delta_engine.check_milestones``). Everything here is plain Python; no LLM is involved.
 """
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from app import db
-from app.config import MilestoneStatesConfig
+from app.config import STAGE_NAMES, AppConfig, StageStatesConfig
 
 MS_DEV, MS_AUTOMATION, MS_SIGNOFF = "dev_complete", "qa_automation", "qa_signoff"
 MILESTONES: tuple[tuple[str, str], ...] = (
@@ -57,13 +60,60 @@ SHEET_SOURCE = db.MANUAL_TARGET_FIELD
 assert db.MILESTONE_KEYS == MILESTONE_KEYS
 
 
-def milestones_reached(state: str, states: MilestoneStatesConfig) -> int:
+assert tuple(key for key, _ in STAGES) == STAGE_NAMES
+# Where a state's stage came from.
+SOURCE_DASHBOARD, SOURCE_YAML, SOURCE_DEFAULT = "dashboard", "yaml", "default"
+
+
+def fold(state: str) -> str:
+    return state.strip().casefold()
+
+
+@dataclass(frozen=True)
+class StageMap:
+    """ADO state → delivery stage. States are matched case-insensitively; a state that is in neither list is Dev."""
+
+    yaml: Mapping[str, str] = field(default_factory=dict)  # folded state → stage, from ado.stage_states
+    dashboard: Mapping[str, str] = field(default_factory=dict)  # folded state → stage, picked on the dashboard
+    names: Mapping[str, str] = field(default_factory=dict)  # folded state → the state as written
+
+    @classmethod
+    def build(cls, states: StageStatesConfig, dashboard: Mapping[str, Mapping[str, str]] | None = None) -> StageMap:
+        yaml: dict[str, str] = {}
+        names: dict[str, str] = {}
+        for stage in STAGE_NAMES:
+            for state in getattr(states, stage):
+                yaml[fold(state)] = stage
+                names.setdefault(fold(state), state.strip())
+        picked = {key: row["stage"] for key, row in (dashboard or {}).items() if row["stage"] in STAGE_ORDER}
+        for key, row in (dashboard or {}).items():
+            names.setdefault(key, row["state"])
+        return cls(yaml=yaml, dashboard=picked, names=names)
+
+    def stage(self, state: str) -> str:
+        key = fold(state)
+        return self.dashboard.get(key) or self.yaml.get(key) or STAGE_DEV
+
+    def yaml_stage(self, state: str) -> str:
+        return self.yaml.get(fold(state), STAGE_DEV)
+
+    def source(self, state: str) -> str:
+        key = fold(state)
+        return SOURCE_DASHBOARD if key in self.dashboard else SOURCE_YAML if key in self.yaml else SOURCE_DEFAULT
+
+    def reached(self, state: str) -> int:
+        """How many milestones (0–3) an item in ``state`` has reached."""
+        return STAGE_ORDER[self.stage(state)]
+
+
+def load_stage_map(conn: sqlite3.Connection, cfg: AppConfig) -> StageMap:
+    """The stage map in effect: the YAML's ``ado.stage_states`` with the dashboard's choices on top."""
+    return StageMap.build(cfg.ado.stage_states, db.state_stages(conn))
+
+
+def milestones_reached(state: str, stages: StageMap) -> int:
     """How many milestones (0–3) an item in ``state`` has reached; later milestones imply the earlier ones."""
-    folded = state.strip().casefold()
-    for index in range(len(MILESTONE_KEYS) - 1, -1, -1):
-        if folded in {s.strip().casefold() for s in getattr(states, MILESTONE_KEYS[index])}:
-            return index + 1
-    return 0
+    return stages.reached(state)
 
 
 def stage_for(reached: int) -> str:
@@ -73,8 +123,8 @@ def stage_for(reached: int) -> str:
     return STAGE_OF_MILESTONE[MILESTONE_KEYS[reached]]
 
 
-def item_stage(state: str, states: MilestoneStatesConfig) -> str:
-    return stage_for(milestones_reached(state, states))
+def item_stage(state: str, stages: StageMap) -> str:
+    return stages.stage(state)
 
 
 def planned_dates(item: Mapping[str, Any]) -> dict[str, tuple[str | None, str | None]]:

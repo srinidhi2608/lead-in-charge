@@ -83,13 +83,19 @@ class SheetError(ValueError):
 
 
 def export_rows(conn: Any, cfg: AppConfig, snapshot_date: str) -> list[dict[str, Any]]:
-    """The snapshot's work items, by assignee then ID, with the milestone dates currently in effect."""
-    items = db.list_work_items(conn, snapshot_date)
+    """The snapshot's work items, by assignee then ID, with the milestone dates currently in effect.
+
+    Like the dashboard, it leaves out the items of members marked inactive. Their IDs are still accepted on upload.
+    """
+    inactive = db.inactive_members(conn)
+    stages = ms.load_stage_map(conn, cfg)
+    items = [i for i in db.list_work_items(conn, snapshot_date)
+             if (i["assigned_to_email"] or "").lower() not in inactive]
     items.sort(key=lambda i: (i["assigned_to_name"] is None, (i["assigned_to_name"] or "").casefold(),
                               i["work_item_id"]))
     rows = []
     for i in items:
-        stage = ms.item_stage(i["state"], cfg.ado.milestone_states)
+        stage = ms.item_stage(i["state"], stages)
         rows.append({
             "work_item_id": i["work_item_id"], "title": i["title"], "work_item_type": i["work_item_type"],
             "state": i["state"], "assigned_to": i["assigned_to_name"] or "Unassigned",

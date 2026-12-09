@@ -6,8 +6,11 @@ Everything here is plain Python over the daily ADO snapshots stored in SQLite:
 * **Deltas**: Day N against the previous snapshot (state transitions, remaining-work changes,
   new items, items that closed or left the area, reassignments, per-member newly assigned items).
 * **Alerts**: stall, WIP inflation / scope creep and deadline risk. Deadline risk is stage-aware: an item's stage
-  comes from its ADO state (``ado.milestone_states``) and each milestone still ahead (Dev complete, QA automation,
-  QA sign-off) is checked against the lead's planned date, so the alert names the stage the item is drifting in.
+  comes from its ADO state (``ms.StageMap``: ``ado.stage_states`` plus the stages picked on the dashboard) and each
+  milestone still ahead (Dev complete, QA automation, QA sign-off) is checked against the lead's planned date, so
+  the alert names the stage the item is drifting in.
+* **Inactive members**: members the lead marked inactive on the dashboard are left out, with their work items, as
+  if they were not on the board. Their stored snapshots are not changed.
 * **Digest**: the Daily Lead Calibration Digest as JSON, Markdown and HTML.
 
 The evaluation date is the snapshot date itself, so evaluating a stored snapshot is
@@ -183,7 +186,7 @@ class MilestoneCheck:
     label: str
     date: str | None
     source: str | None  # "Manual" (the lead's sheet), an ADO field name for QA sign-off, or None
-    reached: bool  # from the ADO state (ado.milestone_states)
+    reached: bool  # from the ADO state (ms.StageMap)
     status: str  # ms.REACHED | ms.LATE | ms.AT_RISK | ms.ON_TRACK | ms.NO_DATE
     working_days: int | None  # to the date; negative once it has passed; None when reached or undated
 
@@ -193,14 +196,14 @@ class MilestoneCheck:
 
 
 def check_milestones(
-    item: Mapping[str, Any], cfg: AppConfig, today: date, calendar: WorkingCalendar
+    item: Mapping[str, Any], cfg: AppConfig, today: date, calendar: WorkingCalendar, stages: ms.StageMap
 ) -> tuple[str, str, tuple[MilestoneCheck, ...]]:
     """``(stage, drift status, checks)`` for one work item.
 
     The drift status is the worst of the milestones still ahead: late if a date has passed, at risk if one is
     within ``thresholds.deadline_warning_days``, on track if they are further away, no date if none has a date.
     """
-    reached = ms.milestones_reached(item["state"], cfg.ado.milestone_states)
+    reached = ms.milestones_reached(item["state"], stages)
     dates = ms.planned_dates(item)
     checks = []
     for index, (key, label) in enumerate(ms.MILESTONES):
@@ -362,6 +365,8 @@ class DriftAnalysis:
     excluded_item_ids: list[int]
     delta: SnapshotDelta
     alerts: list[DriftAlert]
+    inactive_item_ids: list[int] = field(default_factory=list)  # assigned to members marked inactive: left out
+    inactive_members: list[str] = field(default_factory=list)  # emails of roster members marked inactive
 
 
 @dataclass
@@ -492,15 +497,23 @@ def analyze_snapshot(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: st
     previous_date = earlier[-1] if earlier else None
     baseline_date = _pick_baseline(earlier, calendar.shift(today, -t.wip_lookback_working_days))
 
-    items = db.list_work_items(conn, snapshot_date)
-    roster = db.list_roster(conn, snapshot_date)
-    previous = db.list_work_items(conn, previous_date) if previous_date else []
+    inactive = db.inactive_members(conn)
+    stages = ms.load_stage_map(conn, cfg)
+
+    def active(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [i for i in rows if (i["assigned_to_email"] or "").lower() not in inactive]
+
+    all_items = db.list_work_items(conn, snapshot_date)
+    items = active(all_items)
+    full_roster = db.list_roster(conn, snapshot_date)
+    roster = [m for m in full_roster if m["email"].lower() not in inactive]
+    previous = active(db.list_work_items(conn, previous_date)) if previous_date else []
     if baseline_date is None:
         baseline: list[dict[str, Any]] = []
     elif baseline_date == previous_date:
         baseline = previous
     else:
-        baseline = db.list_work_items(conn, baseline_date)
+        baseline = active(db.list_work_items(conn, baseline_date))
     history = db.work_item_history(conn, snapshot_date)
 
     # ---------------------------------------------------------------- per-item insights
@@ -518,7 +531,7 @@ def analyze_snapshot(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: st
             last_activity, source = date.fromisoformat(run_start), "first_seen"
         target = date.fromisoformat(item["target_date"]) if item["target_date"] else None
         horizon, to_target = classify_horizon(target, today, calendar, t.deadline_warning_days)
-        stage, stage_status, checks = check_milestones(item, cfg, today, calendar)
+        stage, stage_status, checks = check_milestones(item, cfg, today, calendar, stages)
         email = item["assigned_to_email"]
         insights[wid] = ItemInsight(
             work_item_id=wid,
@@ -676,6 +689,8 @@ def analyze_snapshot(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: st
         excluded_item_ids=[w for w, ins in insights.items() if ins.excluded],
         delta=delta,
         alerts=alerts,
+        inactive_item_ids=sorted(i["work_item_id"] for i in all_items if i["work_item_id"] not in by_id),
+        inactive_members=sorted(m["email"] for m in full_roster if m["email"].lower() in inactive),
     )
 
 

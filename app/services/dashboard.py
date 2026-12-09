@@ -302,7 +302,8 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
          "sub": (f"+{len(delta.new_items)} new · −{len(delta.removed_items)} closed or left since "
                  f"{delta.previous_snapshot_date}") if delta.previous_snapshot_date else "First snapshot"},
         {"label": "Team members", "value": len(members),
-         "sub": " · ".join(f"{n} {role}" for role, n in sorted(roles.items())) or "None discovered"},
+         "sub": (" · ".join(f"{n} {role}" for role, n in sorted(roles.items())) or "None discovered")
+         + (f" · {len(analysis.inactive_members)} inactive hidden" if analysis.inactive_members else "")},
         {"label": "Drift alerts", "value": len(alerts) if evaluated or alerts else "–",
          "status": ("critical" if high else "warning") if alerts else None,
          "sub": _alert_phrase(alerts) if alerts else ("None" if evaluated else "Not evaluated yet")},
@@ -329,6 +330,8 @@ def build_view(conn: sqlite3.Connection, cfg: AppConfig, snapshot_date: str) -> 
         "workload_scale": scale,
         "categories": de.STATE_CATEGORIES,
         "excluded_count": len(analysis.excluded_item_ids),
+        "inactive_item_count": len(analysis.inactive_item_ids),
+        "inactive_member_count": len(analysis.inactive_members),
         "horizon": horizon,
         "stages": [
             {**row, "cells": [
@@ -387,8 +390,11 @@ def _standup_rows(
 ) -> list[dict[str, Any]]:
     names = {m["email"]: m["display_name"] for m in db.list_roster(conn, snapshot_date)} if snapshot_date else {}
     titles: dict[str, dict[int, str]] = {}
+    inactive = db.inactive_members(conn)
     rows = []
     for r in sorted(recs, key=lambda r: (r["meeting_date"], r["meeting_started_at"] or "", r["id"]), reverse=True):
+        if r["member_email"].lower() in inactive:  # marked inactive on the Overview tab: hidden, still stored
+            continue
         snap = r["snapshot_date"]
         if snap not in titles:
             titles[snap] = {i["work_item_id"]: i["title"] for i in db.list_work_items(conn, snap)}

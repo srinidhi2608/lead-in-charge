@@ -218,14 +218,21 @@ def resolve_member(conn: Any, cfg: AppConfig, email: str) -> str:
     return key
 
 
-def list_members(conn: Any, cfg: AppConfig) -> list[dict[str, Any]]:
-    """Everyone a report can be made for, current team first, then by name."""
+def list_members(conn: Any, cfg: AppConfig, *, include_inactive: bool = False) -> list[dict[str, Any]]:
+    """Everyone a report can be offered for, current team first, then by name.
+
+    Members the lead marked inactive on the Overview tab are left out unless ``include_inactive``; a summary can
+    still be built for them by email (CLI, API, a saved link).
+    """
     latest = db.latest_snapshot_date(conn)
+    inactive = db.inactive_members(conn)
     people = [
-        {"email": email, "name": p["display_name"], "role": p["role"], "current": p["last_seen"] == latest}
+        {"email": email, "name": p["display_name"], "role": p["role"], "current": p["last_seen"] == latest,
+         "active": email not in inactive}
         for email, p in db.member_directory(conn).items() if not is_excluded(email, cfg.ado.exclude_emails)
     ]
-    return sorted(people, key=lambda p: (not p["current"], p["name"].casefold(), p["email"]))
+    return sorted((p for p in people if include_inactive or p["active"]),
+                  key=lambda p: (not p["current"], p["name"].casefold(), p["email"]))
 
 
 # =========================================================================== per-member analysis

@@ -34,12 +34,14 @@ ado:
     dev_work_item_types: ["Task", "User Story", "Product Backlog Item", "Feature"]
   committed_states: ["Active", "Committed", "In Progress", "Doing"]   # Phase 2: stall detection
   closing_states: ["Resolved"]                                        # workload chart: shown as "Closing"
-  milestone_states:                      # which ADO states show a milestone is reached (case-insensitive)
-    dev_complete: ["Resolved"]           # e.g. ["Resolved", "Dev Complete", "Ready for QA", "In QA"]
-    qa_automation: []                    # e.g. ["Automation Done", "Ready for Sign-off"]
-    qa_signoff: []                       # e.g. ["Signed Off"]; closed items leave the board anyway
-    # A state listed for a later milestone counts for the earlier ones; any other state is still in Dev.
-    # The item's stage is the first milestone not yet reached: Dev, QA automation or QA sign-off.
+  stage_states:                          # which delivery stage each ADO state puts an item in (case-insensitive)
+    dev: ["New", "Active"]               # e.g. ["New", "Active", "In Progress", "Peer Review"]; unlisted states are Dev
+    qa_automation: ["Resolved"]          # e.g. ["Resolved", "Ready for QA", "QA Automation"]
+    qa_signoff: []                       # e.g. ["Automation Done", "Ready for Sign-off"]
+    signed_off: []                       # e.g. ["Signed Off"]; closed items leave the board anyway
+    # Each state under one stage. The dashboard (Overview, "Workflow states and stages") can change a state's stage
+    # without editing this file; its choice is kept in the database and wins over this list.
+    # (The older form, milestone_states: {dev_complete, qa_automation, qa_signoff}, is still read.)
   api_version: "7.1"
 
 # -----------------------------------------------------------------------------

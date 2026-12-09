@@ -4,7 +4,7 @@ This file tracks progress phase by phase. A box is ticked only after that
 phase's verification commands pass. The repository root *is* the
 `delivery-governance-agent/` project.
 
-**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑ · Stage milestones ☑ · Standup-only, concise summaries ☑ · Updates in the standup's own words ☑
+**Status:** Plan approved ☑ · Phase 0 ☑ · Phase 1 ☑ · Dashboard UX ☑ · Phase 2 ☑ · Phase 3 ☑ · Phase 4 ☑ · Weekly summaries ☑ · Target dates sheet ☑ · Stage milestones ☑ · Standup-only, concise summaries ☑ · Updates in the standup's own words ☑ · Active members and stage map ☑
 
 ---
 
@@ -889,6 +889,58 @@ docker build --target test -t dga-test . && docker run --rm dga-test
   and showed titles as updates. The day-by-day rows show each day's own line. Light, dark and 420px views render
   without overflow or console errors.
 - [ ] With the team's real standups (manual): check that each update is something the member said.
+
+---
+
+## Active members and the state-to-stage map (requested after the standup-words summaries)
+
+Goal: on the Overview, the lead can mark members inactive (moved to another team, or left) so every other page shows
+only active members' work; and can say which ADO state (Active, Peer Review, ...) is in which stage (Dev, QA
+automation, QA sign-off), because with the default map every item showed as Dev.
+
+- [x] **Storage**: migration 9 adds `inactive_members (email, marked_at)` and `state_stages (state_key, state, stage,
+  updated_at)`. Settings live in SQLite only: the YAML stays read-only, ADO is never written.
+- [x] **Inactive members are hidden when data is read**, never deleted: `analyze_snapshot` leaves out their items
+  (today, previous and baseline snapshots, so no false "closed or left") and roster rows; `db.list_drift_alerts` leaves
+  out their stored alerts, including the standup reconciler's, so the digest and notifier never include them; the
+  Standups tab, the weekly-report picker and grid, and the milestone sheet export skip them. A summary can still be
+  built by email. Standups they attend are still reconciled, so marking them active again loses nothing.
+- [x] **Stage map**: new `ado.stage_states` in stage terms (`dev`, `qa_automation`, `qa_signoff`, `signed_off`; any
+  other state is Dev; default `qa_automation: [Resolved]`, the same as before). The older `milestone_states` is
+  converted (a state under a milestone puts the item in the next stage); setting both is refused. `ms.StageMap`
+  applies the dashboard's per-state choice on top; choosing the YAML's own stage removes the dashboard entry.
+  `check-config` prints the YAML map.
+- [x] **Overview cards**: *Active team members* (tick boxes; roster first, earlier members folded away; items per
+  member; inactive since) and *Workflow states and stages* (each state on the board with its item count, a stage
+  picker and its source; a warning when every state is in Dev). Changed rows are marked and counted; **Save** posts
+  only the changes. The Team workload card and the KPI say how many are hidden; Stage drift links to the map.
+- [x] **API**: `GET/POST /api/settings/members`, `GET/POST /api/settings/stages` (behind the cross-site guard; 400 for
+  an unlisted email, an unknown stage or a bad state name). Each save evaluates drift for the latest snapshot again.
+  `/api/roster/latest` adds `active`.
+
+Verification:
+
+```bash
+pytest -q tests/test_team_settings.py tests/test_milestones.py
+python -m app.cli check-config
+docker build --target test -t dga-test . && docker run --rm dga-test
+```
+
+**Verification log (active members and stage map)**
+- [x] `pytest -q` gives 305 passed on Python 3.13 and 3.12.3 (15 new in `tests/test_team_settings.py`: config in stage
+  terms and the older form, refusals, the dashboard choice winning and going back to the YAML, inactive members hidden
+  from analysis, stored alerts, dashboard, standups, weekly lists, sheet export and check-ins and brought back, routes
+  with the cross-site guard, escaping of ADO state names, migration 9). `ruff` (E,F,W,I,B,UP,SIM) is clean.
+- [x] The image builds; `docker run --rm dga-test` gives 302 passed and 3 skipped.
+- [x] The runtime image on a copy of a schema-v8 database (read-only root, no capabilities): migrated to v9; marking a
+  member inactive and setting *Resolved* to QA sign-off through the API worked and re-evaluated drift; a cross-site
+  POST got 403; both settings survived a container restart; `check-config` prints the stage map; no errors logged.
+- [x] In Chromium (Playwright) on a board with *Active, Peer Review, Ready for QA, QA Automation, Resolved, New* and a
+  member who moved team: before, the stage drift card showed 7 items in Dev and 1 in QA automation; after picking the
+  stages and saving, Dev 5 · QA automation 2 · QA sign-off 1, with the deadline alert naming the new stage. After
+  unticking the member, their 2 items, alerts and standup disappeared from every tab and the KPI read *2 Dev · 1
+  inactive hidden*. Light, dark and 420px render without page overflow or console errors.
+- [ ] With the team's real board (manual): map the team's states on the Overview and check the stage drift card.
 
 ## Open assumptions (flag if wrong)
 

@@ -159,14 +159,14 @@ fails at startup instead of being ignored. The shipped file is commented and wor
 | `organization`, `project` | required | `https://dev.azure.com/<organization>/<project>` |
 | `area_path` | required | e.g. `Project\Team`. Forward slashes are accepted. Teams match when one of their area values equals it (or sits under it, with `include_sub_areas`). |
 | `include_sub_areas` | `true` | WIQL `UNDER` instead of `=`, and teams mapped to child areas. |
-| `exclude_emails` | `[]` | Exact or glob, case-insensitive (`*-bot@example.com`). Never in the roster, never alerted, never emailed. |
+| `exclude_emails` | `[]` | Exact or glob, case-insensitive (`*-bot@example.com`). Never in the roster, never alerted, never emailed. For people who moved to another team or left, use [Active team members](#active-members-and-stages-on-the-overview) on the dashboard instead. |
 | `closed_states` | `Closed, Done, Removed` | Items in these states are not "active". |
 | `work_item_types` | `[]` (all) | e.g. `["User Story", "Task", "Bug"]`. |
 | `target_date_fields` | `TargetDate, DueDate, FinishDate` (`Microsoft.VSTS.Scheduling.*`) | Ordered fallback; the first non-empty field is the item's target date, used as its **QA sign-off** date; otherwise it shows as MISSING. Custom fields work too. A QA sign-off date from the [milestone dates sheet](#milestone-dates-from-a-sheet) takes precedence. |
 | `role_inference` | see YAML | Activity and work-item-type lists used to label each member Dev, QA or Member (majority vote over their active items). |
 | `committed_states` | `Active, Committed, In Progress, Doing` | States in which an idle item counts as stalled. |
 | `closing_states` | `Resolved` | Shown as *Closing* in the team workload chart. |
-| `milestone_states` | `dev_complete: [Resolved]`, the others empty | Which ADO states show that a milestone is reached, per milestone (`dev_complete`, `qa_automation`, `qa_signoff`), case-insensitive. A state listed for a later milestone counts for the earlier ones; any other state is still in Dev. A state may be listed under one milestone only. See [stages](#stages-come-from-the-ado-state). |
+| `stage_states` | `qa_automation: [Resolved]`, the others empty | Which delivery stage each ADO state puts an item in: lists under `dev`, `qa_automation`, `qa_signoff` and `signed_off`, case-insensitive, each state under one stage. Any state not listed is Dev. The dashboard can change a state's stage without editing the file. See [stages](#stages-come-from-the-ado-state). The older `milestone_states` (`dev_complete`, `qa_automation`, `qa_signoff`: the states that show a milestone is reached) is still read; set one or the other. |
 | `api_version` | `7.1` | ADO REST API version. |
 | `base_url` | `https://dev.azure.com` | Change only for a different ADO host. |
 
@@ -510,21 +510,33 @@ settles it (every date is like `03/04/2026`), `lead.date_order` decides.
 
 ### Stages come from the ADO state
 
-An item is in **Dev** until it reaches Dev complete, then in **QA automation**, then in **QA sign-off**. Which
-milestones an item has reached comes only from its ADO state, set in `ado.milestone_states`:
+An item is in **Dev** until it reaches Dev complete, then in **QA automation**, then in **QA sign-off**, then
+**Signed off**. The stage comes only from the item's ADO state, never from dates or standups. Say which state is
+which stage in one of two places:
 
-```yaml
-ado:
-  milestone_states:
-    dev_complete: ["Resolved", "Ready for QA", "In QA"]
-    qa_automation: ["Automation Done", "Ready for Sign-off"]
-    qa_signoff: ["Signed Off"]
-```
+- **On the dashboard** (easiest): Overview, *Workflow states and stages*. It lists every state on the board with its
+  item count; pick a stage for each and click **Save stages**. Drift is evaluated again at once. See
+  [Active members and stages](#active-members-and-stages-on-the-overview).
+- **In the YAML**, as the starting point, with `ado.stage_states` (restart the container after editing it):
 
-A state listed for a later milestone counts for the earlier ones, so an item in *Ready for Sign-off* has reached
-Dev complete and QA automation. The default lists only `Resolved` (Dev complete). If your process has no state for
-"automation done", an item stays in QA automation until it reaches a QA sign-off state or closes, so add your own
-states. Restart the container after editing the YAML.
+  ```yaml
+  ado:
+    stage_states:
+      dev: ["New", "Active", "Peer Review"]            # optional: any state not listed is Dev
+      qa_automation: ["Resolved", "Ready for QA", "QA Automation"]
+      qa_signoff: ["Automation Done", "Ready for Sign-off"]
+      signed_off: ["Signed Off"]
+  ```
+
+A stage picked on the dashboard wins over the YAML; picking the YAML's own stage again goes back to the YAML. The
+default lists only `Resolved` (QA automation), so with a workflow such as *Active → Peer Review → Ready for QA → QA
+Automation* every item shows as Dev until you map those states. The Overview says so when every state on the board
+is in Dev. `check-config` prints the YAML's map.
+
+The stage says which milestones are reached: an item in QA automation has reached Dev complete, one in QA sign-off
+has also reached QA automation, and a signed-off item has reached all three. YAML written with the older
+`milestone_states` key still works: a state listed there under a milestone puts the item in the next stage
+(`dev_complete: [Resolved]` is the same as `qa_automation: [Resolved]` above).
 
 For each item, the dates of the milestones it has not reached are checked against the snapshot date:
 
@@ -602,9 +614,9 @@ dark mode. Untrusted ADO and meeting text is always escaped.
 
 | Tab | Shows |
 |---|---|
-| Overview | KPI tiles (including items late in a stage); team workload by state category; **stage drift**: items per delivery stage (Dev, QA automation, QA sign-off) that are late, at risk, on track or undated, each count linking to the items; the delivery horizon by QA sign-off date (overdue, due soon, next two weeks, later, missing); top alerts; changes since the previous snapshot. |
+| Overview | KPI tiles (including items late in a stage); team workload by state category; **stage drift**: items per delivery stage (Dev, QA automation, QA sign-off) that are late, at risk, on track or undated, each count linking to the items; the delivery horizon by QA sign-off date (overdue, due soon, next two weeks, later, missing); top alerts; changes since the previous snapshot; and two settings: **Active team members** and **Workflow states and stages** ([below](#active-members-and-stages-on-the-overview)). |
 | Work items | The [milestone dates sheet](#milestone-dates-from-a-sheet) (download, upload); every active item with its stage, drift status and a column per milestone date (late, at risk or reached), with search, filters (state, type, assignee, stage, drift status, sign-off horizon, alerts) and sortable columns. Filters are kept in the URL. |
-| Team | The discovered roster: role, source (team or assignee), per-stage counts, idle days, alerts. |
+| Team | The discovered roster (without members marked inactive): role, source (team or assignee), per-stage counts, idle days, alerts. |
 | Drift & changes | All alerts with filters, the evaluation context and thresholds, and every day-over-day change. |
 | Standups | Per-member reconciliation, unplanned work, blockers and LLM status per meeting (when Circleback is enabled), with the items the LLM listed but the meeting never referred to (*Left out, not talked about*). |
 | Weekly reports | Pick a member and a week to open their [weekly summary](#weekly-summaries-for-the-activity-tracker) of what they reported in standups; a four-week grid of the whole team. |
@@ -613,6 +625,31 @@ dark mode. Untrusted ADO and meeting text is always escaped.
 Toolbar buttons: **Sync ADO** (sync, then evaluate), **Evaluate drift**, **Ingest standups** (when enabled) and
 **Notifier dry run**. There is deliberately no "send" button: real drafts and sends happen only through
 `python -m app.cli notify`, `POST /api/notify/run`, or the scheduler, and always follow the mode.
+
+### Active members and stages on the Overview
+
+Two cards at the foot of the Overview hold settings the lead changes from time to time. Both are saved in the
+database (`./data/pulse_history.db`), not in the YAML and never in ADO, and saving one evaluates drift for the
+latest snapshot again so alerts and the digest follow at once.
+
+**Active team members** lists everyone on the ADO roster (and, folded away, earlier members who are no longer on
+the board) with a tick box. Untick someone who moved to another team or left, then click **Save members**. From
+then on, wherever data is read:
+
+- their work items are left out of the Overview, Work items, Team and Drift tabs, the KPIs, the digest and the
+  milestone dates sheet (the Team workload card says how many are hidden);
+- their alerts are not listed, so no check-in is ever drafted or sent to them;
+- their standup extractions are not shown, and they are not offered on the Weekly reports tab. A summary can still
+  be opened for them by email (CLI, API or a saved link); the picker marks them *(inactive)*.
+
+Nothing is deleted: ADO snapshots, alerts and standups stay stored, and ticking them again brings it all back.
+Standups they attend are still read, so nothing is missing if they come back. The roster itself still comes only
+from ADO: someone new on the team appears ticked after the next sync, and someone no longer on the board drops off
+by itself. Use `ado.exclude_emails` for identities that are never people on the team (build accounts, the lead).
+
+**Workflow states and stages** lists every ADO state on the board, with its item count, the stage it puts an item
+in, and where that came from (*YAML*, *Set here*, or *Not listed: Dev*). See
+[stages come from the ADO state](#stages-come-from-the-ado-state).
 
 ## CLI reference
 
@@ -644,7 +681,11 @@ with 403; `curl` and scripts are unaffected.
 |---|---|
 | `GET /health` | Status, DB schema version, LLM mode, notifier mode, scheduler state. |
 | `POST /api/sync/ado` | Run a sync. 409 while one is running, 503 without `ADO_PAT`, 502 on ADO errors. |
-| `GET /api/roster/latest` | Discovered teams and members. |
+| `GET /api/roster/latest` | Discovered teams and members, each with `active` (false when marked inactive on the dashboard). |
+| `GET /api/settings/members` | Everyone who can be marked active or inactive: the roster, then earlier members, with item counts. |
+| `POST /api/settings/members` | `{"changes": {"email": true\|false}}`: mark members active (true) or inactive (false), then evaluate drift again. 400 for an email that is not listed. |
+| `GET /api/settings/stages` | Every ADO state on the board (or named by the YAML or the dashboard) with its stage and where it comes from. |
+| `POST /api/settings/stages` | `{"stages": {"ADO state": "dev\|qa_automation\|qa_signoff\|signed_off"}}`: set the stage of states, then evaluate drift again. 400 for an unknown stage. |
 | `GET /api/work-items/latest` | Active items, each with its stage, drift status and milestone checks. Query: `state`, `type`, `assignee` (email or `unassigned`), `stage` (`dev`, `qa_automation`, `qa_signoff`, `signed_off`), `drift` (`late`, `at_risk`, `on_track`, `no_date`, `done`), `horizon`, `alert`, `q`, `sort` (also `stage`), `order`. |
 | `GET /api/work-items/target-dates?format=csv\|json` | The milestone dates sheet for the latest snapshot (CSV download by default; JSON adds each item's stage). 409 before the first sync. |
 | `POST /api/work-items/target-dates?dry_run=` | Upload an edited sheet as the request body (CSV, at most 2 MB; `X-File-Name` is recorded). 400 lists every problem and saves nothing; 413 if too large. Returns what changed and the refreshed drift result. |
@@ -696,7 +737,9 @@ store.
   - alerts, digests and the notification audit;
   - milestone dates from the sheet (one row per work item and milestone, with the file name and time of the
     upload; each upload is also listed in `/api/sync/runs`). Dates from the earlier single-date sheet were moved
-    to QA sign-off when the schema migrated.
+    to QA sign-off when the schema migrated;
+  - the Overview settings: the emails of members marked inactive (with the date), and the stage picked for each
+    ADO state.
 
   The schema migrates itself on startup.
 - **Back up** with `backup-db`. It uses SQLite's online backup, so the copy is consistent even while the app is
@@ -734,6 +777,8 @@ store.
 | No teams or roster found | `area_path` must match a team's area value exactly (or be its parent with `include_sub_areas`). |
 | Standups are fetched but not reconciled | The **Standups** tab's Meetings table explains each meeting: name filter, lookback window, no attendee matched to the roster, or no notes. |
 | A story someone did talk about is missing from their summary | The **Standups** tab shows it as *Left out, not talked about*: the notes describe it in words that share nothing with its ADO title. Mention the id in the standup, or make the title more descriptive. See [only items the standup talks about](#only-items-the-standup-talks-about). |
+| Every item shows as Dev | The team's ADO states are not mapped to stages. Pick them under *Workflow states and stages* on the Overview, or list them in `ado.stage_states`. See [stages](#stages-come-from-the-ado-state). |
+| Someone who left still shows on the dashboard | They still have active items under the area path in ADO. Untick them under *Active team members* on the Overview; their items are then hidden everywhere. |
 | Circleback returns no meetings | The API key only lists meetings its owner recorded. Use the recorder's key, or webhook mode. |
 | Notifier returns 409 "not evaluated" | Run **Evaluate drift** (or `evaluate-drift`) after the latest sync. |
 | Check-ins are `blocked` | The ADO snapshot is older than `notifier.max_snapshot_age_days`; sync first. |

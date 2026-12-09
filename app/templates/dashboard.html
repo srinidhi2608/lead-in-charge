@@ -208,6 +208,19 @@
     table.stage-table td a { font-weight: 600; }
     table.stage-table tbody tr:last-child th { border-bottom: 0; }
     td.ms, td.stage { white-space: nowrap; }
+    /* Settings on the Overview tab: who is active, and each ADO state's stage. */
+    .card.flush .notice { margin: 0 16px 12px; }
+    .settings-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 12px 16px;
+                        border-top: 1px solid var(--grid); }
+    .check { display: inline-flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+    .check input { width: 16px; height: 16px; margin: 2px 0 0; flex: none; accent-color: var(--btn); }
+    .check b { font-weight: 600; }
+    tr.is-inactive .check b, tr.is-inactive td.num { color: var(--ink-2); }
+    tr.changed td:first-child { box-shadow: inset 3px 0 0 var(--focus); }
+    table.data select { font: inherit; font-size: 13px; padding: 4px 6px; border-radius: 6px; max-width: 100%;
+                        border: 1px solid var(--border); background: var(--surface); color: var(--ink); }
+    details.earlier { padding: 10px 16px 0; border-top: 1px solid var(--grid); }
+    details.earlier table.data { margin-top: 6px; }
 
     #tip { position: absolute; z-index: 50; max-width: 340px; background: var(--ink); color: var(--surface);
            padding: 6px 9px; border-radius: 6px; font-size: 12.5px; line-height: 1.4; pointer-events: none;
@@ -338,6 +351,7 @@
           </ul>
           {% else %}<div class="empty">No active work items.</div>{% endif %}
           {% if view.excluded_count %}<p class="subtitle" style="margin:10px 0 0">{{ view.excluded_count }} item{{ '' if view.excluded_count == 1 else 's' }} assigned to excluded identities (<code>ado.exclude_emails</code>) are not charted.</p>{% endif %}
+          {% if view.inactive_member_count %}<p class="subtitle" style="margin:10px 0 0">{{ view.inactive_member_count }} member{{ '' if view.inactive_member_count == 1 else 's' }} marked inactive {{ 'is' if view.inactive_member_count == 1 else 'are' }} hidden here and on every tab, with {{ view.inactive_item_count }} work item{{ '' if view.inactive_item_count == 1 else 's' }}. <a href="#members-card">Change it under Active team members</a>.</p>{% endif %}
         </div>
         <div class="card">
           <h2>Changes since {{ drift.previous_snapshot_date or 'the previous snapshot' }}</h2>
@@ -353,6 +367,50 @@
           </dl>
           {% else %}<div class="empty">This is the first snapshot; changes appear after the next sync on a later day.</div>{% endif %}
         </div>
+        {% set sm = settings.members %}{% set sg = settings.stages %}
+        <div class="card flush" id="members-card">
+          <div class="head">
+            <h2>Active team members</h2>
+            <p class="subtitle">Untick anyone who moved to another team or left. Inactive members and their work items are
+              hidden on every tab, and left out of drift alerts, check-ins and weekly summaries. Nothing is deleted: tick
+              them again to bring it all back. The roster itself still comes from ADO.</p>
+          </div>
+          <form data-settings="members" aria-label="Active team members">
+            {% macro member_rows(rows) %}
+              {% for m in rows %}
+              <tr class="{{ '' if m.active else 'is-inactive' }}">
+                <td><label class="check"><input type="checkbox" data-email="{{ m.email }}" data-was="{{ 'true' if m.active else 'false' }}"{% if m.active %} checked{% endif %}>
+                  <span><b>{{ m.name }}</b><span class="field" style="display:block">{{ m.email }}</span></span></label></td>
+                <td><span class="role-chip">{{ m.role }}</span></td>
+                <td class="num">{{ m['items'] }}</td>
+                <td>{% if m.active %}Active{% else %}<span class="muted">Inactive{% if m.inactive_since %} since {{ m.inactive_since }}{% endif %}</span>{% endif %}
+                  {% if not m.on_board and m.last_seen %}<div class="field">Last on the board {{ m.last_seen }}</div>{% endif %}</td>
+              </tr>
+              {% endfor %}
+            {% endmacro %}
+            <div class="table-wrap">
+              <table class="data">
+                <thead><tr><th>Active · member</th><th>Role</th><th class="num">Items now</th><th>Status</th></tr></thead>
+                <tbody>{{ member_rows(sm.board) }}</tbody>
+              </table>
+            </div>
+            {% if not sm.board %}<div class="no-rows">Nobody is on the ADO roster yet.</div>{% endif %}
+            {% if sm.earlier %}
+            <details class="earlier"{% if sm.earlier|rejectattr('active')|list %} open{% endif %}>
+              <summary>Earlier members, not on the board now ({{ sm.earlier|length }})</summary>
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Active · member</th><th>Role</th><th class="num">Items now</th><th>Status</th></tr></thead>
+                <tbody>{{ member_rows(sm.earlier) }}</tbody>
+              </table></div>
+            </details>
+            {% endif %}
+            <div class="settings-actions">
+              <button type="submit" class="btn">Save members</button>
+              <span class="status" data-settings-status aria-live="polite">{{ sm.active }} active on the board{% if sm.inactive %} · {{ sm.inactive }} inactive, {{ sm.hidden_items }} work item{{ '' if sm.hidden_items == 1 else 's' }} hidden{% endif %}</span>
+            </div>
+          </form>
+        </div>
+
       </div>
 
       <div>
@@ -360,7 +418,7 @@
           <h2>Stage drift</h2>
           <p class="subtitle">Active items by delivery stage (from the ADO state) and how the planned dates still ahead stand
             on {{ snapshot_date }}. Late: a date has passed; at risk: due within {{ view.thresholds.deadline_warning_days }}
-            working days. Click a number to see the items.</p>
+            working days. Click a number to see the items. <a href="#stages-card">Which state is in which stage</a></p>
           <div class="table-wrap">
             <table class="data stage-table">
               <thead><tr><th>Stage</th><th class="num">Items</th>
@@ -403,8 +461,43 @@
           {% elif drift.evaluated %}<div class="empty">{{ icon('good') }} No drift alerts for this snapshot.</div>
           {% else %}<div class="empty">Not evaluated yet.</div>{% endif %}
         </div>
+        <div class="card flush" id="stages-card">
+          <div class="head">
+            <h2>Workflow states and stages</h2>
+            <p class="subtitle">The delivery stage each ADO state puts a work item in. Stage drift, deadline alerts and the
+              milestone columns use it. <code>ado.stage_states</code> in the YAML is the starting point; a stage picked
+              here is saved in the database and wins over it. Picking the YAML's stage again goes back to the YAML.</p>
+          </div>
+          {% if sg.all_dev %}<div class="notice st-warning">{{ icon('warning') }}<div class="grow"><b>Every state on the board is in Dev.</b> Pick the stage for the states your review and QA work use, so items move through QA automation and QA sign-off.</div></div>{% endif %}
+          <form data-settings="stages" aria-label="Workflow states and stages">
+            {% if sg.rows %}
+            <div class="table-wrap">
+              <table class="data">
+                <thead><tr><th>ADO state</th><th class="num">Items</th><th>Stage</th><th>From</th></tr></thead>
+                <tbody>
+                {% for r in sg.rows %}
+                  <tr>
+                    <td>{{ r.state }}{% if not r.on_board %}<div class="field">Not on the board now</div>{% endif %}</td>
+                    <td class="num">{{ r['items'] }}</td>
+                    <td><select data-state="{{ r.state }}" data-was="{{ r.stage }}" aria-label="Stage for {{ r.state }}">
+                      {% for key, label in sg.stages %}<option value="{{ key }}"{% if key == r.stage %} selected{% endif %}>{{ label }}</option>{% endfor %}
+                    </select></td>
+                    <td>{{ r.source_label }}{% if r.source == 'dashboard' %}<div class="field">YAML: {{ r.yaml_stage_label }}</div>{% endif %}</td>
+                  </tr>
+                {% endfor %}
+                </tbody>
+              </table>
+            </div>
+            {% else %}<div class="no-rows">No work items on the board yet.</div>{% endif %}
+            <div class="settings-actions">
+              <button type="submit" class="btn">Save stages</button>
+              <span class="status" data-settings-status aria-live="polite">{% for s in sg.by_stage %}{{ s.label }} {{ s['items'] }}{{ ' · ' if not loop.last }}{% endfor %}</span>
+            </div>
+          </form>
+        </div>
       </div>
     </div>
+
   </section>
 
   {# ============================================================== Work items #}
@@ -503,7 +596,7 @@
   <section id="panel-team" role="tabpanel" aria-labelledby="tab-team">
     <div class="card flush">
       <div class="head"><h2>Discovered roster</h2>
-        <p class="subtitle">Members of the ADO teams mapped to this Area Path, plus assignees of its active items, minus <code>ado.exclude_emails</code>. This table is the data behind the workload chart.</p></div>
+        <p class="subtitle">Members of the ADO teams mapped to this Area Path, plus assignees of its active items, minus <code>ado.exclude_emails</code>{% if view.inactive_member_count %} and the {{ view.inactive_member_count }} marked inactive on the <a href="#members-card">Overview</a>{% endif %}. This table is the data behind the workload chart.</p></div>
       <div class="filters" data-filters="team-table" role="search" aria-label="Filter team">
         <input type="search" data-filter="q" data-match="text" placeholder="Search name or email…" aria-label="Search team">
         <select data-filter="role" aria-label="Role"><option value="">All roles</option>
@@ -966,6 +1059,73 @@
         sheetButton.disabled = false;
       }
     });
+  }
+
+  /* ---------------------------------------------------------------- settings (active members, stages) */
+  function settingsChanges(form) {
+    const changes = {};
+    if (form.dataset.settings === "members") {
+      $$("input[data-email]", form).forEach((box) => {
+        if (box.checked !== (box.dataset.was === "true")) changes[box.dataset.email] = box.checked;
+      });
+      return { changes };
+    }
+    $$("select[data-state]", form).forEach((select) => {
+      if (select.value !== select.dataset.was) changes[select.dataset.state] = select.value;
+    });
+    return { stages: changes };
+  }
+  $$("form[data-settings]").forEach((form) => {
+    const status = $("[data-settings-status]", form);
+    const button = $("button[type=submit]", form);
+    const idle = status.textContent;
+    form.addEventListener("change", (event) => {
+      const field = event.target.closest("input[data-email], select[data-state]");
+      if (!field) return;
+      const was = field.dataset.was;
+      const now = field.type === "checkbox" ? String(field.checked) : field.value;
+      field.closest("tr").classList.toggle("changed", now !== was);
+      const n = Object.keys(Object.values(settingsChanges(form))[0]).length;
+      status.className = "status";
+      status.textContent = n ? n + (n === 1 ? " unsaved change" : " unsaved changes") : idle;
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const payload = settingsChanges(form);
+      if (!Object.keys(Object.values(payload)[0]).length) {
+        status.className = "status";
+        status.textContent = "Nothing has changed.";
+        return;
+      }
+      button.disabled = true;
+      status.className = "status";
+      status.textContent = "Saving and evaluating drift again…";
+      try {
+        const res = await fetch("/api/settings/" + form.dataset.settings, {
+          method: "POST", body: JSON.stringify(payload),
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const detail = Array.isArray(body.detail) ? body.detail.map((d) => d.msg).join("; ") : body.detail;
+          throw new Error(detail || "HTTP " + res.status);
+        }
+        if (body.drift_error) throw new Error(body.drift_error);
+        status.textContent = "Saved. Reloading…";
+        sessionStorage.setItem("dga-scroll", form.closest(".card").id);
+        window.location.reload();
+      } catch (err) {
+        status.className = "status err";
+        status.textContent = err.message;
+        button.disabled = false;
+      }
+    });
+  });
+  const scrollTo = sessionStorage.getItem("dga-scroll");
+  if (scrollTo) {
+    sessionStorage.removeItem("dga-scroll");
+    const card = document.getElementById(scrollTo);
+    if (card) window.addEventListener("load", () => card.scrollIntoView({ block: "start" }));
   }
 
   /* ---------------------------------------------------------------- filters (one row above each table) */

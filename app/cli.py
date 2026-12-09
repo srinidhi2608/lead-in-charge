@@ -275,6 +275,13 @@ def main(argv: list[str] | None = None) -> int:
         jobs = ", ".join(f"{name} '{cron}'" for name, cron in cfg.schedule.jobs().items())
         print("  Schedule:   " + (f"on ({cfg.lead.timezone}): {jobs}" if cfg.schedule.enabled else "off"))
         print(f"  Timezone:   {cfg.lead.timezone}")
+        stages = cfg.ado.stage_states
+        listed = " · ".join(f"{label}: {', '.join(getattr(stages, key)) or '–'}"
+                            for key, label in (("qa_automation", "QA automation"), ("qa_signoff", "QA sign-off"),
+                                               ("signed_off", "Signed off")))
+        print(f"  Stages:     {listed}; any other state is Dev"
+              + (" (from the older ado.milestone_states)" if cfg.ado.milestone_states is not None else ""))
+        print("              stages picked on the dashboard (Overview) are stored in the database and win over these")
         return 0
 
     if args.command == "sync-ado":
